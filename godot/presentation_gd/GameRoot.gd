@@ -378,6 +378,7 @@ func _start_game(staged: bool = false) -> void:
 	assets = AssetDB.new("", null, null, "", mod_vfs)
 	assets.mod_asset_fallback.connect(_on_mod_asset_fallback)
 	assets.large_texture_loaded.connect(_on_large_texture_loaded)
+	assets.thumbnail_changed.connect(Callable(vm, "InvalidateBridgedPictureCache").unbind(2))
 	_record_flight("MODS_MOUNTED", "mounted=%d safe_boot=%s" % [
 		_mounted_mod_count,
 		str(_safe_boot_triggered),
@@ -1045,6 +1046,7 @@ func advance_frame() -> void:
 	var wheel_n := 0 if _ui_hidden_for_cg else router.wheel_notch()
 	if stage != null:
 		stage.rotate_hit_polls()
+		stage.begin_picture_state_snapshot(vm, pointer)
 		if stage.is_visual_interpolation_enabled():
 			stage.begin_visual_step()
 	var defer_step := _stage_has_defer_render and stage != null
@@ -1077,6 +1079,8 @@ func advance_frame() -> void:
 	var session_start := Time.get_ticks_usec() if _profile_enabled else 0
 	if not combined:
 		session.AdvanceFrame()
+	if stage != null and vm.HasSnapshotPolledHits():
+		stage.merge_picture_state_polls(vm.TakeSnapshotPolledSlots(), vm.SnapshotHitMatched())
 	var pictures_start := Time.get_ticks_usec() if _profile_enabled else 0
 	if faulted:
 		if defer_step:
@@ -2536,16 +2540,17 @@ func _release_frame_pacing() -> void:
 func _sync_frame_pacing_and_interp() -> void:
 	if stage != null and stage.has_method("set_visual_interpolation_enabled"):
 		stage.set_visual_interpolation_enabled(target_fps() > 60)
-	if _is_headless() or _frame_pacing == null:
+	if _frame_pacing == null:
 		return
 	if not _window_focused or _app_paused or _idle_throttle_active:
 		_release_frame_pacing()
 		return
-	if _prefs.should_use_windows_timer_period():
-		_frame_pacing.call("Acquire")
+	if _prefs.should_use_windows_timer_period() and bool(_frame_pacing.call("Acquire")):
 		_frame_pacing.call("ResetSchedule")
 	else:
 		_release_frame_pacing()
+		if _prefs.should_use_windows_frame_pacer():
+			_prefs.apply_performance_tier(false)
 
 
 func _on_frame_pre_draw() -> void:
@@ -3732,6 +3737,8 @@ static func speaker_meter_text_for_pct(master_pct: int) -> String:
 
 
 func set_retail_master_step(step: int, persist_system: bool = true) -> int:
+	if vm != null:
+		vm.InvalidateBridgedPictureSlot(SPEAKER_METER_SLOT)
 	return _settings_ux.set_retail_master_step(step, persist_system, vm, stage, audio, overlays, session)
 
 

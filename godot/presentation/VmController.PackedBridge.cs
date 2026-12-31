@@ -15,6 +15,68 @@ public partial class VmController
     private float _pictureStateCachePointerY;
     private bool _pictureStateCacheHasPointer;
 
+    private readonly Dictionary<int, int> _pictureStateSnapshot = new();
+    private readonly Godot.Collections.Array<Vector2I> _snapshotChanges = new();
+    private readonly HashSet<int> _dirtySnapshotSlots = new();
+    private readonly HashSet<int> _snapshotPolledSlots = new();
+    private readonly Godot.Collections.Array<int> _snapshotPollBuffer = new();
+    private float _snapshotPointerX;
+    private float _snapshotPointerY;
+    private bool _hasPictureStateSnapshot;
+    private bool _snapshotHitMatch;
+
+    public void BeginFramePictureStateSnapshot(int[] pairs, float pointerX, float pointerY)
+    {
+        _pictureStateSnapshot.Clear();
+        for (int i = 0; i < pairs.Length; i += 2)
+            _pictureStateSnapshot[pairs[i]] = pairs[i + 1];
+        if (_snapshotChanges.Count < pairs.Length / 2)
+            _snapshotChanges.Resize(pairs.Length / 2);
+        ReuseFramePictureStateSnapshot(0, pointerX, pointerY);
+    }
+
+    // The native array is shared with the stage. Marshalling a PackedInt32Array copies it to a new int[].
+    public Godot.Collections.Array<Vector2I> PictureStateSnapshotChanges() => _snapshotChanges;
+
+    public void ReuseFramePictureStateSnapshot(int changes, float pointerX, float pointerY)
+    {
+        for (int i = 0; i < changes; i++)
+        {
+            var pair = _snapshotChanges[i];
+            _pictureStateSnapshot[pair.X] = pair.Y;
+        }
+        _snapshotPointerX = pointerX;
+        _snapshotPointerY = pointerY;
+        _dirtySnapshotSlots.Clear();
+        ResetSnapshotPolls();
+        _hasPictureStateSnapshot = true;
+        // Commands left by an out-of-step draw have not reached the stage yet.
+        foreach (var cmd in _pictureQueue)
+            InvalidatePictureStateCacheForCommand(cmd);
+    }
+
+    private void ResetSnapshotPolls()
+    {
+        _snapshotPolledSlots.Clear();
+        _snapshotHitMatch = false;
+    }
+
+    public bool HasSnapshotPolledHits() => _snapshotPolledSlots.Count != 0;
+
+    public bool SnapshotHitMatched() => _snapshotHitMatch;
+
+    // Borrowed by the stage until the next drain. Invalidation must preserve earlier polls.
+    public Godot.Collections.Array<int> TakeSnapshotPolledSlots()
+    {
+        if (_snapshotPollBuffer.Count != _snapshotPolledSlots.Count)
+            _snapshotPollBuffer.Resize(_snapshotPolledSlots.Count);
+        int i = 0;
+        foreach (int slot in _snapshotPolledSlots)
+            _snapshotPollBuffer[i++] = slot;
+        _snapshotPolledSlots.Clear();
+        return _snapshotPollBuffer;
+    }
+
     public bool HasQueuedPictures() => _pictureQueue.Count > 0;
 
     public bool HasQueuedPictureForSlot(int slot)
@@ -58,17 +120,19 @@ public partial class VmController
 
     public void InvalidatePictureStateCache()
     {
+        _hasPictureStateSnapshot = false;
         _pictureStateFrameCache.Clear();
     }
 
     private void InvalidatePictureStateCacheForCommand(PictureCmd cmd)
     {
-        if (_pictureStateFrameCache.Count == 0) return;
         if (cmd.HasSpan)
         {
-            _pictureStateFrameCache.Clear();
+            InvalidatePictureStateCache();
             return;
         }
+        if (_hasPictureStateSnapshot) _dirtySnapshotSlots.Add(cmd.Number);
+        if (_pictureStateFrameCache.Count == 0) return;
         long baseKey = (long)cmd.Number << 8;
         _pictureStateFrameCache.Remove(baseKey | 0L);
         _pictureStateFrameCache.Remove(baseKey | 1L);
@@ -167,7 +231,7 @@ public partial class VmController
     {
         _pictureStateTarget = target;
         _pictureStateMethod = method;
-        _pictureStateFrameCache.Clear();
+        InvalidatePictureStateCache();
         _pictureStateCacheHasPointer = false;
     }
 

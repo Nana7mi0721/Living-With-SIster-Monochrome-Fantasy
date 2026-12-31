@@ -822,6 +822,14 @@ func picture_state(number: int, field: int, pointer: Vector2 = Vector2.ZERO) -> 
 	return null
 
 
+func begin_picture_state_snapshot(vm: VmController, pointer: Vector2) -> void:
+	_slot_trim.begin_picture_state_snapshot(self, vm, pointer)
+
+
+func merge_picture_state_polls(slots: Array[int], matched: bool) -> void:
+	_PictureSlotTrimHelper.merge_picture_state_polls(self, slots, matched)
+
+
 func rotate_hit_polls() -> void:
 	_last_polled_hit_slots = _polled_hit_slots.duplicate()
 	_polled_hit_slots.clear()

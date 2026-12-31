@@ -8,7 +8,11 @@ namespace Lwsmf.Presentation;
 public partial class VmController
 {
     /// <summary>Test hook: stop emitting the signal while still tracking picture state.</summary>
-    public bool EmitPictureSignals { get; set; } = true;
+    public bool EmitPictureSignals
+    {
+        get => _emitPictureSignals;
+        set => SetPictureMode(ref _emitPictureSignals, value);
+    }
 
     private const int PicJsonBuilderInitialCapacity = 4096;
     private const int PicJsonBuilderMaxCapacity = 64 * 1024;
@@ -36,12 +40,154 @@ public partial class VmController
     private readonly System.Text.StringBuilder _picJsonSb = new(PicJsonBuilderInitialCapacity);
     private readonly List<int> _pictureKeysToRemove = new();
     private int _pictureQueueCompactThreshold = MaxPictureQueueSize;
+    private bool _emitPictureSignals = true;
+    private bool _queuePictureSignals = true;
+    private bool _trackPicturesOnly;
 
-    /// <summary>Queue JSON picture commands; disable only for tests on the frozen signal.</summary>
-    public bool QueuePictureSignals { get; set; } = true;
+    /// <summary>Queue picture commands; disable only for tests on the frozen signal.</summary>
+    public bool QueuePictureSignals
+    {
+        get => _queuePictureSignals;
+        set => SetPictureMode(ref _queuePictureSignals, value);
+    }
 
     /// <summary>Test hook: drain queued pictures into track-only state instead of drawing Controls.</summary>
-    public bool TrackPicturesOnly { get; set; }
+    public bool TrackPicturesOnly
+    {
+        get => _trackPicturesOnly;
+        set => SetPictureMode(ref _trackPicturesOnly, value);
+    }
+
+    private void SetPictureMode(ref bool mode, bool value)
+    {
+        if (mode == value) return;
+        mode = value;
+        InvalidateBridgedPictureCache();
+    }
+
+    // The stage can retain opcode 290 effects across same-graphic redraws, including after load.
+    private readonly record struct BridgedPicture(PictureCmd? StaticCommand, bool HasEffect);
+    private readonly Dictionary<int, BridgedPicture> _bridgedPictures = new();
+
+    public void InvalidateBridgedPictureCache() =>
+        InvalidateBridgedRange(int.MinValue, int.MaxValue);
+
+    public void InvalidateBridgedPictureSlot(int slot)
+    {
+        if (_bridgedPictures.TryGetValue(slot, out var previous) && previous.StaticCommand != null)
+            _bridgedPictures[slot] = new(null, previous.HasEffect);
+    }
+
+    internal void ClearBridgedPictures()
+    {
+        _bridgedPictures.Clear();
+        InvalidatePictureStateCache();
+        ResetSnapshotPolls();
+    }
+
+    internal void RestoreBridgedPicture(SavedPicture picture)
+    {
+        InvalidatePictureStateCache();
+        _bridgedPictures[picture.Number] = new(null, picture.Effects290.HasValue || picture.RollbackEffects290 != null);
+    }
+
+    private void InvalidateBridgedRange(int lo, int hi, bool erase = false, bool effect = false)
+    {
+        if (_bridgedPictures.Count == 0) return;
+        _pictureKeysToRemove.Clear();
+        foreach (int slot in _bridgedPictures.Keys)
+        {
+            if (slot >= lo && slot <= hi)
+                _pictureKeysToRemove.Add(slot);
+        }
+        for (int i = 0; i < _pictureKeysToRemove.Count; i++)
+        {
+            int slot = _pictureKeysToRemove[i];
+            if (erase)
+                _bridgedPictures.Remove(slot);
+            else
+                _bridgedPictures[slot] = new(null, effect || _bridgedPictures[slot].HasEffect);
+        }
+        _pictureKeysToRemove.Clear();
+    }
+
+    private void InvalidateBridgedEffect(int[] args)
+    {
+        if (args.Length < 4)
+        {
+            InvalidateBridgedPictureCache();
+            return;
+        }
+        int lo = Math.Min(args[2], args[3]), hi = Math.Max(args[2], args[3]);
+        if (lo == hi)
+        {
+            if (_bridgedPictures.ContainsKey(lo)) _bridgedPictures[lo] = new(null, true);
+            return;
+        }
+        InvalidateBridgedRange(lo, hi, effect: true);
+    }
+
+    private void InvalidateBridgedCommand(PictureCmd cmd)
+    {
+        bool erase = IsImmediateZeroFadeErase(cmd);
+        if (TryGetSpanRange(cmd, out int lo, out int hi))
+            InvalidateBridgedRange(lo, hi, erase);
+        else if (erase)
+            _bridgedPictures.Remove(cmd.Number);
+        else
+            InvalidateBridgedPictureSlot(cmd.Number);
+        if (cmd.Action is PictureAction.Draw or PictureAction.Set)
+            _bridgedPictures.TryAdd(cmd.Number, default);
+    }
+
+    private bool CanCacheStaticPicture(PictureCmd cmd)
+    {
+        ReadOnlySpan<int> args = cmd.Args;
+        if (cmd.Relative || cmd.KeepShift || cmd.BlendMode == 15
+            || args is [> 0, ..] || args.Contains(PictureUnchanged)
+            || cmd.Animate.AsSpan().ContainsAnyExcept(0))
+            return false;
+        // PictureStage hides zero-tone raster windows until an effect changes their brightness.
+        if (cmd.Kind is 3 or 4 && cmd.BlendMode == 0 && args.Length >= 16
+            && (args[10] & 0x02000000) != 0 && args[13] <= 0 && args[14] <= 0 && args[15] <= 0)
+            return false;
+
+        // AssetDB resolves relative prefixes and either slash before looking up live thumbnails.
+        var file = cmd.File.AsSpan().TrimStart().TrimStart("./\\");
+        if (file.StartsWith("<") || file.StartsWith("Save/", StringComparison.OrdinalIgnoreCase)
+            || file.StartsWith(@"Save\", StringComparison.OrdinalIgnoreCase)
+            || file.StartsWith("DLC_Data/save_sd_", StringComparison.OrdinalIgnoreCase)
+            || file.StartsWith(@"DLC_Data\save_sd_", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (OperatingSystem.IsIOS() && cmd.Number == 5) return false;
+        for (int i = 0; i < _delayedPictures.Count; i++)
+            if (_delayedPictures[i].Slot == cmd.Number) return false;
+        return true;
+    }
+
+    private bool IsRepeatedStaticPicture(PictureCmd cmd, int delay)
+    {
+        if (delay != 0 || cmd.HasSpan || cmd.Action is not (PictureAction.Draw or PictureAction.Set))
+        {
+            InvalidateBridgedCommand(cmd);
+            return false;
+        }
+        _bridgedPictures.TryGetValue(cmd.Number, out var previous);
+        if (previous.HasEffect) return false;
+        if (!CanCacheStaticPicture(cmd))
+        {
+            _bridgedPictures[cmd.Number] = default;
+            return false;
+        }
+        // Opcode 150 owns immutable command payloads. Compare the full wire values, including lengths.
+        if (previous.StaticCommand is { } last && last.Action == cmd.Action
+            && last.Kind == cmd.Kind && last.Anchor == cmd.Anchor && last.ScaleMode == cmd.ScaleMode
+            && last.BlendMode == cmd.BlendMode && last.File == cmd.File && last.Text == cmd.Text
+            && last.Args.AsSpan().SequenceEqual(cmd.Args) && last.Animate.AsSpan().SequenceEqual(cmd.Animate))
+            return true;
+        _bridgedPictures[cmd.Number] = new(cmd, false);
+        return false;
+    }
 
     /// <summary>Drain queued picture commands as a JSON array (avoids managed Variant containers).</summary>
     public string TakePicturesJson()
@@ -147,7 +293,6 @@ public partial class VmController
     {
         _lastPictureAnchor = cmd.Anchor;
         _lastPictureKind = cmd.Kind;
-        InvalidatePictureStateCacheForCommand(cmd);
         int delay = GetPictureDelay(cmd);
         if (cmd.Action != PictureAction.DelayReset && delay > 0)
         {
@@ -157,6 +302,9 @@ public partial class VmController
         {
             ApplyPictureImmediate(cmd, cancelPendingOnErase: true);
         }
+        if (EmitPictureSignals && QueuePictureSignals && !TrackPicturesOnly && IsRepeatedStaticPicture(cmd, delay))
+            return;
+        InvalidatePictureStateCacheForCommand(cmd);
         if (!EmitPictureSignals)
             return;
         if (QueuePictureSignals)
@@ -380,6 +528,10 @@ public partial class VmController
             entry.Remaining--;
             if (entry.Remaining <= 0)
             {
+                InvalidatePictureStateCache();
+                InvalidateBridgedPictureSlot(entry.Slot);
+                if (entry.Cmd.Action is PictureAction.Draw or PictureAction.Set)
+                    _bridgedPictures.TryAdd(entry.Slot, default);
                 // A delayed Erase firing on schedule must not cancel later delayed commands queued behind it.
                 ApplyPictureImmediate(entry.Cmd, cancelPendingOnErase: false);
             }
@@ -676,6 +828,8 @@ public partial class VmController
     // converges to authoritative C# state instead of dropping head commands.
     private void RebuildPictureQueueFromAuthoritativeState()
     {
+        _bridgedPictures.Clear();
+        InvalidatePictureStateCache();
         GD.PushWarning(
             $"[VmController] picture queue reached {_pictureQueue.Count} entries after compaction; rebuilding from {_pictures.Count} live picture(s) and {_delayedPictures.Count} pending delayed command(s).");
         _pictureQueue.Clear();
@@ -702,6 +856,7 @@ public partial class VmController
                     snap = ClonePictureForSlot(snap, snap.Number, overrideDelay: 0, clearRelative: true, forceDrawIfMove: true);
                 }
                 _pictureQueue.Add(snap);
+                _bridgedPictures[snap.Number] = default;
             }
             _pictureKeysToRemove.Clear();
         }

@@ -861,6 +861,7 @@ func run_suite() -> bool:
 	_test_background_hidden_texture_trim_and_defer_batching(stage)
 	_test_packed_picture_commands(stage)
 	_test_packed_static_redraws(stage)
+	_test_picture_state_snapshot(stage)
 	_test_deferred_band_sorting()
 	_test_mobile_scene_redraws(assets)
 	await _test_bedroom_picture_pool(assets)
@@ -876,6 +877,49 @@ func run_suite() -> bool:
 		return true
 	print("PICTURE_STATE_TEST_FAIL %d/%d" % [checks - failures, checks])
 	return false
+
+
+func _test_picture_state_snapshot(stage: PictureStage) -> void:
+	stage.clear_pictures()
+	var vm := VmController.new()
+	var pointer := Vector2(139.5, 7.5)
+	stage.set_defer_render(true)
+	stage.draw_picture(6200, 0, "", "clock", [0, 1, 1, 1, 255, 140, 7, 100], 3, 2)
+	stage.track_picture(6201, 0, "", "", [0, 1, 1, 1, 255, 160, 7, 100], 3, 2)
+	stage.track_picture(6202, 0, "", "", [0, 1, 1, 1, 255, 140, 7, 100, 0, 0, 0x02000000, 0, 0, 0, 0, 0], 3, 3)
+	stage.begin_picture_state_snapshot(vm, pointer)
+	var pairs: PackedInt32Array = stage._slot_trim._snapshot_pairs
+	var snapshot := {}
+	for i in range(0, pairs.size(), 2):
+		snapshot[pairs[i]] = pairs[i + 1]
+	check(snapshot == {6200: 2, 6201: 1, 6202: 0}, "Snapshot includes every slot even before deferred rendering")
+	check(not stage.has_active_hit_polls() and not stage.had_hit_match(), "Building the snapshot does not poll")
+	for slot in [6200, 6201, 6202, 6203]:
+		var expected := int(snapshot[slot] == 2) if snapshot.has(slot) else -1
+		check(stage.picture_state(slot, 8, pointer) == expected, "Snapshot matches live hit for %d" % slot)
+		check(stage.picture_state(slot, 9, pointer) == int(snapshot.has(slot)), "Snapshot matches live existence for %d" % slot)
+	var live_polls := stage._polled_hit_slots.duplicate()
+	check(live_polls == {6200: true, 6201: true}, "Hidden and absent slots never poll")
+	stage.rotate_hit_polls()
+	stage.rotate_hit_polls()
+	stage.picture_state(6201, 8, pointer)
+	stage.merge_picture_state_polls([6200], true)
+	check(stage._polled_hit_slots == live_polls and stage.has_active_hit_polls(), "Snapshot and live polls merge")
+	check(stage.had_hit_match() and stage.had_hit_match_this_frame(), "Snapshot hit counts this frame")
+	stage.merge_picture_state_polls([6201], false)
+	check(stage.had_hit_match_this_frame(), "A miss cannot clear an earlier match")
+	stage.rotate_hit_polls()
+	check(stage._last_polled_hit_slots == live_polls and stage.has_active_hit_polls(), "Polls survive one rotation")
+	check(stage.had_hit_match() and not stage.had_hit_match_this_frame(), "Previous match lasts one more frame")
+	stage.rotate_hit_polls()
+	check(not stage.has_active_hit_polls() and not stage.had_hit_match(), "Polls expire on the next rotation")
+	stage.begin_picture_state_snapshot(vm, Vector2(140, 7))
+	check(stage._slot_trim._snapshot_pairs[1] == 1, "Pointer on the excluded right edge changes a hit to a miss")
+	stage.set_defer_render(false)
+	stage.clear_pictures()
+	stage.begin_picture_state_snapshot(vm, pointer)
+	check(stage._slot_trim._snapshot_pairs.is_empty(), "An empty stage drops every previous pair")
+	vm.free()
 
 
 func _test_bedroom_picture_pool(assets: AssetDB) -> void:

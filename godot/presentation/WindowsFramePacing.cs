@@ -137,10 +137,7 @@ public partial class WindowsFramePacing : RefCounted
 
     private readonly object _gate = new();
     private readonly NativeResources _resources = new();
-    private long _anchorTicks;
-    private long _frameIndex;
-    private int _scheduledFps;
-    private double _spinLeadSeconds;
+    private FrameSchedule _schedule;
     private bool _disposed;
 
     public bool IsActive => _resources.IsAcquired;
@@ -156,7 +153,7 @@ public partial class WindowsFramePacing : RefCounted
             bool wasActive = _resources.IsAcquired;
             bool ok = _resources.Acquire();
             if (ok && !wasActive)
-                ResetScheduleLocked();
+                _schedule.Reset();
             return ok;
         }
     }
@@ -165,7 +162,7 @@ public partial class WindowsFramePacing : RefCounted
     {
         lock (_gate)
         {
-            ResetScheduleLocked();
+            _schedule.Reset();
             _resources.Release();
         }
     }
@@ -174,7 +171,7 @@ public partial class WindowsFramePacing : RefCounted
     {
         lock (_gate)
         {
-            ResetScheduleLocked();
+            _schedule.Reset();
         }
     }
 
@@ -197,43 +194,23 @@ public partial class WindowsFramePacing : RefCounted
             if (!_resources.IsAcquired && !_resources.Acquire())
                 return;
 
-            long now = Stopwatch.GetTimestamp();
-            if (_anchorTicks == 0 || _scheduledFps != targetFps)
-            {
-                ResetScheduleLocked(now, targetFps);
+            if (!_schedule.TryBeginFrame(Stopwatch.GetTimestamp(), targetFps, freq, out deadline))
                 return;
-            }
 
-            _frameIndex++;
-            long elapsedTicks = (long)(((Int128)_frameIndex * freq + (targetFps / 2)) / targetFps);
-            deadline = _anchorTicks + elapsedTicks;
-
-            if (now >= deadline)
-            {
-                long periodTicks = Math.Max(1L, freq / targetFps);
-                long overshootTicks = now - deadline;
-                if (overshootTicks > periodTicks / 2)
-                {
-                    ResetScheduleLocked(now, targetFps);
-                }
-                else if (overshootTicks > 0)
-                {
-                    // A mild overshoot must not compress the next slot: sliding the grid
-                    // with the overshoot keeps the cadence at one full period instead of
-                    // period - overshoot, which would show up as a one-frame sawtooth.
-                    _anchorTicks += overshootTicks;
-                }
-                return;
-            }
-
-            scheduleAnchor = _anchorTicks;
-            spinLeadTicks = (long)(_spinLeadSeconds * freq);
+            scheduleAnchor = _schedule.AnchorTicks;
+            spinLeadTicks = (long)(_schedule.SpinLeadSeconds * freq);
             timerHandle = _resources.TryAcquireTimerHandle(out addedRef);
         }
 
         try
         {
-            WaitUntilTicks(deadline, freq, addedRef ? timerHandle : null, spinLeadTicks, scheduleAnchor);
+            long? timerOvershoot = WaitUntilTicks(deadline, freq, timerHandle, spinLeadTicks);
+            long afterWait = Stopwatch.GetTimestamp();
+            lock (_gate)
+            {
+                if (!_disposed && _schedule.AnchorTicks == scheduleAnchor && _schedule.Fps == targetFps)
+                    _schedule.FinishWait(afterWait, deadline, freq, timerOvershoot);
+            }
         }
         finally
         {
@@ -242,34 +219,16 @@ public partial class WindowsFramePacing : RefCounted
         }
     }
 
-    private void WaitUntilTicks(long deadline, long freq, SafeWaitHandle? timerHandle,
-        long spinLeadTicks, long scheduleAnchor)
+    private long? WaitUntilTicks(long deadline, long freq, SafeWaitHandle? timerHandle, long spinLeadTicks)
     {
         long remaining = deadline - Stopwatch.GetTimestamp();
         if (remaining <= 0)
-            return;
+            return null;
 
+        long? timerOvershoot = null;
         if (timerHandle != null)
         {
-            IntPtr rawHandle = timerHandle.DangerousGetHandle();
-            if (rawHandle != IntPtr.Zero && remaining > spinLeadTicks)
-            {
-                long wakeTargetTicks = deadline - spinLeadTicks;
-                long sleepTicks = remaining - spinLeadTicks;
-                long dueTime100Ns = -(long)(((Int128)sleepTicks * 10_000_000L) / freq);
-                if (dueTime100Ns < 0
-                    && SetWaitableTimer(rawHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false)
-                    && WaitForSingleObject(rawHandle, 200) == WaitObject0)
-                {
-                    long overshootTicks = Stopwatch.GetTimestamp() - wakeTargetTicks;
-                    lock (_gate)
-                    {
-                        // A reset during the wait starts a new schedule with its own lead.
-                        if (_anchorTicks == scheduleAnchor)
-                            _spinLeadSeconds = NextSpinLeadSeconds(_spinLeadSeconds, overshootTicks, freq);
-                    }
-                }
-            }
+            timerOvershoot = WaitForTimer(timerHandle, remaining, spinLeadTicks, deadline, freq);
         }
         else
         {
@@ -283,6 +242,22 @@ public partial class WindowsFramePacing : RefCounted
 
         while (!Volatile.Read(ref _disposed) && Stopwatch.GetTimestamp() < deadline)
             Thread.SpinWait(16);
+        return timerOvershoot;
+    }
+
+    internal static long? WaitForTimer(SafeWaitHandle timerHandle, long remaining, long spinLeadTicks,
+        long deadline, long freq)
+    {
+        // A spin-only frame must still let a previously inflated lead decay.
+        if (remaining <= spinLeadTicks) return 0;
+        IntPtr rawHandle = timerHandle.DangerousGetHandle();
+        long sleepTicks = remaining - spinLeadTicks;
+        long dueTime100Ns = -(long)(((Int128)sleepTicks * 10_000_000L) / freq);
+        if (rawHandle != IntPtr.Zero && dueTime100Ns < 0
+            && SetWaitableTimer(rawHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false)
+            && WaitForSingleObject(rawHandle, 200) == WaitObject0)
+            return Stopwatch.GetTimestamp() - (deadline - spinLeadTicks);
+        return null;
     }
 
     // Overshoot is relative to the timer target, so only the safety margin needs adding.
@@ -296,12 +271,54 @@ public partial class WindowsFramePacing : RefCounted
         return Math.Clamp(next, MinSpinLeadSeconds, MaxSpinLeadSeconds);
     }
 
-    private void ResetScheduleLocked(long anchorTicks = 0, int targetFps = 0)
+    // Accessed under _gate. The wait itself runs outside the lock and may outlive a reset.
+    internal struct FrameSchedule
     {
-        _anchorTicks = anchorTicks;
-        _frameIndex = 0;
-        _scheduledFps = targetFps;
-        _spinLeadSeconds = InitialSpinLeadSeconds;
+        internal long AnchorTicks { get; private set; }
+        internal long FrameIndex { get; private set; }
+        internal int Fps { get; private set; }
+        internal double SpinLeadSeconds { get; private set; }
+
+        internal void Reset(long anchorTicks = 0, int targetFps = 0)
+        {
+            AnchorTicks = anchorTicks;
+            FrameIndex = 0;
+            Fps = targetFps;
+            SpinLeadSeconds = InitialSpinLeadSeconds;
+        }
+
+        internal bool TryBeginFrame(long now, int targetFps, long freq, out long deadline)
+        {
+            if (AnchorTicks == 0 || Fps != targetFps)
+            {
+                Reset(now, targetFps);
+                deadline = now;
+                return false;
+            }
+            FrameIndex++;
+            deadline = AnchorTicks + (long)(((Int128)FrameIndex * freq + Fps / 2) / Fps);
+            if (now < deadline) return true;
+            AdjustForLateFrame(now, deadline, freq);
+            return false;
+        }
+
+        internal void FinishWait(long afterWait, long deadline, long freq, long? timerOvershoot)
+        {
+            if (timerOvershoot.HasValue)
+                SpinLeadSeconds = NextSpinLeadSeconds(SpinLeadSeconds, timerOvershoot.Value, freq);
+            if (afterWait > deadline)
+                AdjustForLateFrame(afterWait, deadline, freq);
+        }
+
+        private void AdjustForLateFrame(long now, long deadline, long freq)
+        {
+            // Slide the grid so a late frame never shortens the next period.
+            long overshoot = now - deadline;
+            if (overshoot > (freq / Fps) / 2)
+                Reset(now, Fps);
+            else
+                AnchorTicks += overshoot;
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -311,7 +328,7 @@ public partial class WindowsFramePacing : RefCounted
             lock (_gate)
             {
                 _disposed = true;
-                ResetScheduleLocked();
+                _schedule.Reset();
                 _resources.DisposeFinal();
             }
         }

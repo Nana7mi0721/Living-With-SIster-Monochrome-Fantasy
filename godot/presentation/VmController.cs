@@ -234,6 +234,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     public bool LoadPrograms(string? path = null)
     {
+        InvalidateBridgedPictureCache();
         LastError = "";
         _virtualGameData.Clear();
         try
@@ -480,8 +481,18 @@ public partial class VmController : Node, IHost, IVmSession
         return true;
     }
 
+    private MapRuntime? _map;
+
     /// <summary>Active map runtime: pages start on their own each frame (map_runtime.rs start_pending).</summary>
-    public MapRuntime? Map { get; set; }
+    public MapRuntime? Map
+    {
+        get => _map;
+        set
+        {
+            if (_map != value) InvalidateBridgedPictureCache();
+            _map = value;
+        }
+    }
 
     /// <summary>One-shot action-key press for the current frame (map_runtime.rs try_trigger).</summary>
     public bool ActionKeyRequested { get; set; }
@@ -494,6 +505,7 @@ public partial class VmController : Node, IHost, IVmSession
     {
         _insideStepFrame = true;
         _pictureStateFrameCache.Clear();
+        if (!_hasPictureStateSnapshot) ResetSnapshotPolls();
         try
         {
             if (Map != null && ActionKeyRequested)
@@ -521,7 +533,7 @@ public partial class VmController : Node, IHost, IVmSession
         finally
         {
             _insideStepFrame = false;
-            _pictureStateFrameCache.Clear();
+            InvalidatePictureStateCache();
         }
     }
 
@@ -717,11 +729,11 @@ public partial class VmController : Node, IHost, IVmSession
     {
         Vm.StopAll();
         ResetDialogueState();
+        ClearBridgedPictures();
         _pictures.Clear();
         _delayedPictures.Clear();
         _pictureQueue.Clear();
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
-        _pictureStateFrameCache.Clear();
         _reservedEvents.Clear();
     }
     public void ResetDiagnostics() => Vm.ResetDiagnostics();
@@ -752,11 +764,11 @@ public partial class VmController : Node, IHost, IVmSession
         _isWaitingMessage = false;
         _messageDismissed = true;
         _currentChoices = Array.Empty<string>();
+        ClearBridgedPictures();
         _pictures.Clear();
         _delayedPictures.Clear();
         _pictureQueue.Clear();
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
-        _pictureStateFrameCache.Clear();
         _pictureStateCacheHasPointer = false;
         Vm.ReturnToTitleRequested = false;
         Vm.EndGameRequested = false;
@@ -803,8 +815,18 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Optional active media.pak reader for mobile GET_FILE_EXIST probes.</summary>
     public MediaPakReader? MediaPak { get; set; }
 
+    private ModVfs? _modVfs;
+
     /// <summary>Optional active Mod virtual filesystem for Mod text/file/dir probes.</summary>
-    public ModVfs? ModVfs { get; set; }
+    public ModVfs? ModVfs
+    {
+        get => _modVfs;
+        set
+        {
+            InvalidateBridgedPictureCache();
+            _modVfs = value;
+        }
+    }
 
     /// <summary>Optional unpacked asset root (e.g., work/all) for base game file/dir probes.</summary>
     public string AssetRoot { get; set; } = "";

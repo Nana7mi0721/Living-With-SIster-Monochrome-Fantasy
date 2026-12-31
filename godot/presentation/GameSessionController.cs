@@ -164,7 +164,7 @@ public partial class GameSessionController : Node
                 effectiveSavePath = DefaultSavePath(profileHash);
                 _activeSaveProfile = string.IsNullOrWhiteSpace(profileHash) ? "default" : profileHash;
             }
-            _session = new GameSession(vm, new CallableView(ui), DefaultDataPath(), effectiveSavePath);
+            _session = new GameSession(vm, new CallableView(ui, vm), DefaultDataPath(), effectiveSavePath);
             _session.ReseedRngOnLoad = _reseedRngOnLoad;
             _session.DeterministicRng = _deterministicRng;
             _session.AutoBattleCommands = _autoBattleCommands;
@@ -326,8 +326,18 @@ public partial class GameSessionController : Node
     public bool PersistRetailMasterVolume(int pct) => TrySessionBool(s => s.PersistRetailMasterVolume(pct));
     public bool SaveGameToSlot(int slot, bool refreshUi = true) => TrySessionBool(s => s.SaveGameToSlot(slot, refreshUi));
     public bool DeleteSlot(int slot, bool refreshUi = true) => TrySessionBool(s => s.DeleteSlot(slot, refreshUi));
-    public void RefreshSaveUiForSlot(int slot) => TrySessionAction(s => s.RefreshSaveUiForSlot(slot));
-    public void InvalidateSaveCache() => TrySessionAction(s => s.InvalidateSaveCache());
+    public void RefreshSaveUiForSlot(int slot)
+    {
+        _vm?.InvalidateBridgedPictureCache();
+        TrySessionAction(s => s.RefreshSaveUiForSlot(slot));
+    }
+
+    public void InvalidateSaveCache()
+    {
+        _vm?.InvalidateBridgedPictureCache();
+        TrySessionAction(s => s.InvalidateSaveCache());
+    }
+
     public bool LoadGame() => TrySessionBool(s => s.LoadGame());
     private int _mapTilesWarmStarted;
     private ConcurrentDictionary<int, byte> _warmMaps = new();
@@ -714,12 +724,10 @@ public partial class GameSessionController : Node
         return Path.Combine(Path.GetDirectoryName(basePath) ?? ".", GameSession.BgResumeFileName);
     }
 
-    private sealed class CallableView : IGameSessionView
+    private sealed class CallableView(Godot.Control host, VmController vm) : IGameSessionView
     {
         private static readonly string[] SnapshotFlagKeys = { "blend", "scale_mode" };
-        private readonly Godot.Control _host;
-
-        public CallableView(Godot.Control host) => _host = host;
+        private readonly Godot.Control _host = host;
 
         private bool HostAlive => GodotObject.IsInstanceValid(_host);
 
@@ -794,7 +802,11 @@ public partial class GameSessionController : Node
 
         public void OnLoadCompleted() => CallHost("_on_load_completed");
 
-        public void ClearPictures() => CallHost("_on_clear_pictures");
+        public void ClearPictures()
+        {
+            vm.ClearBridgedPictures();
+            CallHost("_on_clear_pictures");
+        }
 
         private static readonly bool ProfileEnabled =
             string.Equals(System.Environment.GetEnvironmentVariable("LWSMF_PROFILE"), "1", StringComparison.Ordinal)
@@ -803,11 +815,13 @@ public partial class GameSessionController : Node
         public void RestorePictures(IReadOnlyList<SavedPicture> pictures)
         {
             long t0 = ProfileEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            vm.ClearBridgedPictures();
             var entries = new Godot.Collections.Array();
             for (int i = 0; i < pictures.Count; i++)
             {
                 SavedPicture? picture = pictures[i];
                 if (picture == null) continue;
+                vm.RestoreBridgedPicture(picture);
                 entries.Add(ToGodotPicture(picture));
             }
             long t1 = ProfileEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;

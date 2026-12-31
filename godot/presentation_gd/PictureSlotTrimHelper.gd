@@ -19,8 +19,46 @@ var trimmed_slots: Dictionary = {}            # number -> resolved_file
 var _packed_args: Array = []
 var _packed_anim: Array = []
 var _packed_flags: Dictionary = {}
+var _snapshot_pairs := PackedInt32Array()
+var _snapshot_changes: Array[Vector2i]
+var _snapshot_vm_id := 0
 var _autosave_label := ""
 var _align_autosave_label := false
+
+
+func begin_picture_state_snapshot(stage: PictureStage, vm: VmController, pointer: Vector2) -> void:
+	var size := stage._cmds.size() * 2
+	var rebuild := _snapshot_pairs.size() != size or _snapshot_vm_id != vm.get_instance_id()
+	if rebuild:
+		_snapshot_pairs.resize(size)
+	var i := 0
+	var changes := 0
+	for slot: int in stage._cmds:
+		var state: Dictionary = stage._states.get(slot, PictureStage.EMPTY_DICT)
+		var status := 0
+		if not state.get("hidden", false):
+			status = 2 if stage._hit_rect(slot).has_point(pointer) else 1
+		if _snapshot_pairs[i] != slot:
+			_snapshot_pairs[i] = slot
+			rebuild = true
+		if _snapshot_pairs[i + 1] != status:
+			_snapshot_pairs[i + 1] = status
+			if not rebuild:
+				_snapshot_changes[changes] = Vector2i(slot, status)
+				changes += 1
+		i += 2
+	if rebuild:
+		vm.BeginFramePictureStateSnapshot(_snapshot_pairs, pointer.x, pointer.y)
+		_snapshot_changes = vm.PictureStateSnapshotChanges()
+		_snapshot_vm_id = vm.get_instance_id()
+	else:
+		vm.ReuseFramePictureStateSnapshot(changes, pointer.x, pointer.y)
+
+
+static func merge_picture_state_polls(stage: PictureStage, slots: Array[int], matched: bool) -> void:
+	for slot in slots:
+		stage._polled_hit_slots[slot] = true
+	stage._hit_match_this_frame = stage._hit_match_this_frame or matched
 
 
 static func _copy_packed_range(out: Array, flat: PackedInt32Array, offsets: PackedInt32Array, index: int) -> void:

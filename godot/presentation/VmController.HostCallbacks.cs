@@ -188,12 +188,15 @@ public partial class VmController
 
     public void Teleport(int target, int map, int x, int y, int options)
     {
+        InvalidateBridgedPictureCache();
+        InvalidatePictureStateCache();
         EmitSignal(SignalName.TeleportRequested, target, map, x, y, options);
     }
 
     public void Transition(int kind, int flags)
     {
-        _pictureStateFrameCache.Clear();
+        InvalidateBridgedPictureCache();
+        InvalidatePictureStateCache();
         EmitSignal(SignalName.TransitionRequested, kind, flags);
     }
 
@@ -207,7 +210,8 @@ public partial class VmController
     /// <summary>151 ChangeColor: the argument is a palette index, so the colour layer maps it.</summary>
     public void ChangeColor(int color, int frames)
     {
-        _pictureStateFrameCache.Clear();
+        InvalidateBridgedPictureCache();
+        InvalidatePictureStateCache();
         EmitSignal(SignalName.ColorChangeRequested, color, frames);
     }
 
@@ -221,6 +225,26 @@ public partial class VmController
     /// for absent pictures.</summary>
     public int? PictureState(int number, int field)
     {
+        if (_insideStepFrame && _hasPictureStateSnapshot)
+        {
+            if (_snapshotPointerX != PointerX || _snapshotPointerY != PointerY)
+                InvalidatePictureStateCache();
+            else if (!_dirtySnapshotSlots.Contains(number))
+            {
+                bool exists = _pictureStateSnapshot.TryGetValue(number, out int status);
+                if (field == 9) return exists ? 1 : 0;
+                if (field == 8)
+                {
+                    if (!exists) return -1;
+                    if (status == 0) return 0;
+                    _snapshotPolledSlots.Add(number);
+                    if (status != 2) return 0;
+                    _snapshotHitMatch = true;
+                    return 1;
+                }
+                if (!exists && field is >= 0 and <= 5 or 10) return null;
+            }
+        }
         if (_pictureStateTarget == null || !GodotObject.IsInstanceValid(_pictureStateTarget)) return null;
         bool useCache = _insideStepFrame && (uint)field <= 0xFFu;
         long cacheKey = ((long)number << 8) | ((uint)field & 0xFFu);
@@ -340,7 +364,8 @@ public partial class VmController
 
     public void Effect(int kind, int duration, int[] args)
     {
-        _pictureStateFrameCache.Clear();
+        InvalidateBridgedEffect(args);
+        InvalidatePictureStateCache();
         EmitSignal(SignalName.EffectRequested, kind, duration, args);
     }
 

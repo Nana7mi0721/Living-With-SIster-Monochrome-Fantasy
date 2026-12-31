@@ -151,6 +151,10 @@ public partial class PresentationTest : Node
             Check(!vm.Faulted, "presentation chain faulted the VM (" + vm.FaultReason + ")");
 
             RunBridgeRegressions(harness);
+            TestStaticPictureBridge();
+            TestPictureInvalidation();
+            TestMultiSlotHudInvalidation();
+            TestPictureStateSnapshot();
             RunPacingVfsAndRedactionRegressions();
 
             if (_failures.Count > 0)
@@ -410,6 +414,343 @@ public partial class PresentationTest : Node
         TestLanLoopbackOmitsAdvertisedUrls();
         TestLanAccessDeniedStopsBinding();
         TestPreferredPrivateBindAddressUsesAdapterScores();
+    }
+
+    private static PictureCmd HudPicture(int slot = 6000, PictureAction action = PictureAction.Draw,
+        string file = "hud.png", string text = "", byte kind = 0, byte anchor = 0, byte blend = 0,
+        byte scaleMode = 0, int[]? args = null, int[]? animate = null, bool relative = false,
+        bool keepShift = false, bool span = false) => new()
+    {
+        Number = slot, Action = action, File = file, Text = text, Kind = kind, Anchor = anchor,
+        BlendMode = blend, ScaleMode = scaleMode, Relative = relative, KeepShift = keepShift, HasSpan = span,
+        Args = args ?? [0, 1, 1, 1, 255, 0, 4, 100, 0, 0, 0x02000000, 0, 0, 100, 100, 100, 100],
+        Animate = animate ?? [],
+    };
+
+    private static int DrainPictureCount(VmController vm)
+    {
+        using var batch = vm.TakePicturesPacked();
+        return batch.Count == 0 ? 0 : batch["count"].AsInt32();
+    }
+
+    private void TestStaticPictureBridge()
+    {
+        var vm = new VmController();
+        AddChild(vm);
+        PictureCmd hud = HudPicture();
+        vm.Picture(hud);
+        Check(DrainPictureCount(vm) == 1, "First HUD draw must cross the bridge");
+        vm.StepFrame();
+        vm.Picture(HudPicture());
+        Check(!vm.HasQueuedPictures() && DrainPictureCount(vm) == 0, "Equal HUD payloads must stay local across frames");
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++) vm.Picture(hud);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Check(allocated == 0 && !vm.HasQueuedPictures(), $"Repeated HUD draws allocated {allocated} bytes or queued another draw");
+
+        void CheckChange(PictureCmd changed, string field)
+        {
+            vm.Picture(changed);
+            vm.Picture(changed);
+            Check(DrainPictureCount(vm) == 1, $"A change in {field} must cross the bridge once");
+            vm.Picture(hud);
+            Check(DrainPictureCount(vm) == 1, $"Restoring {field} must cross the bridge");
+        }
+        foreach (int index in new[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16 })
+        {
+            int[] args = (int[])hud.Args.Clone();
+            args[index]++;
+            CheckChange(HudPicture(args: args), $"args[{index}]");
+        }
+        CheckChange(HudPicture(args: hud.Args[..9]), "argument length");
+        CheckChange(HudPicture(file: "HUD.png"), "file");
+        CheckChange(HudPicture(text: "12"), "text");
+        CheckChange(HudPicture(kind: 2), "kind");
+        CheckChange(HudPicture(anchor: 3), "anchor");
+        CheckChange(HudPicture(blend: 1), "blend");
+        CheckChange(HudPicture(scaleMode: 3), "scale mode");
+        CheckChange(HudPicture(animate: [0, 0]), "zero animation length");
+        CheckChange(HudPicture(action: PictureAction.Set), "action");
+        vm.Picture(HudPicture(6001, kind: 2, anchor: 3));
+        vm.Picture(hud);
+        Check(vm.LastPictureAnchor == hud.Anchor && vm.LastPictureKind == hud.Kind && DrainPictureCount(vm) == 1,
+            "Suppressed HUD draws must still update the last picture metadata");
+
+        foreach (var dynamicPicture in new[]
+        {
+            HudPicture(args: [3]), HudPicture(args: [0, 1, 1, 1, 255, -1000000]), HudPicture(blend: 15),
+            HudPicture(animate: [0, 1]), HudPicture(relative: true), HudPicture(keepShift: true),
+            HudPicture(span: true, args: [0, 1, 1, 1, 255, 0, 4, 100, 0, 0, 0, 0, 6002]),
+            HudPicture(file: "Save/test.jpg"), HudPicture(file: @" ..\sAve\test.jpg"),
+            HudPicture(file: " <TRI-LEFT>"), HudPicture(file: "DLC_Data/save_sd_1.png"),
+        })
+        {
+            vm.Picture(dynamicPicture);
+            vm.Picture(dynamicPicture);
+            vm.Picture(hud);
+            Check(DrainPictureCount(vm) == 3, "Dynamic commands must pass through and invalidate the old HUD draw");
+        }
+        vm.QueueFree();
+    }
+
+    private void TestPictureInvalidation()
+    {
+        var vm = new VmController();
+        AddChild(vm);
+        PictureCmd hud = HudPicture();
+        vm.Picture(hud);
+        DrainPictureCount(vm);
+        void CheckRepaint(string reason)
+        {
+            vm.Picture(hud);
+            Check(DrainPictureCount(vm) == 1, $"{reason} must force the next HUD draw");
+        }
+        foreach (var command in new[]
+        {
+            HudPicture(action: PictureAction.Erase), HudPicture(action: PictureAction.Move),
+            HudPicture(action: PictureAction.DelayReset),
+            HudPicture(6002, PictureAction.Move, span: true, args: [2, 1, 1, 1, 255, 8, 4, 100, 0, 0, 0, 0, 5999]),
+            HudPicture(5999, PictureAction.Erase, span: true, args: [0, 0, 0, 6002]),
+            HudPicture(6002, PictureAction.DelayReset, span: true, args: [5999]),
+        })
+        {
+            vm.Picture(command);
+            Check(DrainPictureCount(vm) == 1, $"{command.Action} must cross the bridge");
+            CheckRepaint(command.Action.ToString());
+        }
+        vm.Picture(HudPicture(args: [0, 1, 1, 1, 255, 30, 40, 100, 0, 0, 0, 1]));
+        Check(DrainPictureCount(vm) == 1, "Delayed picture must cross the bridge");
+        CheckRepaint("Delayed enqueue");
+        vm.StepFrame();
+        CheckRepaint("Pending delay");
+        vm.StepFrame();
+        CheckRepaint("Delay activation");
+        vm.Picture(hud);
+        Check(DrainPictureCount(vm) == 0, "A settled slot must become cacheable again");
+        vm.InvalidateBridgedPictureCache();
+        CheckRepaint("Explicit invalidation");
+        vm.Teleport(0, 3, 1, 2, 0);
+        CheckRepaint("Teleport");
+        vm.Transition(0, 1);
+        CheckRepaint("Transition");
+        vm.ChangeColor(0, 1);
+        CheckRepaint("Tint");
+        vm.SetModVfs(null);
+        CheckRepaint("Mod reload");
+
+        int signals = 0;
+        vm.PictureRequested += (_, _, _, _, _) => signals++;
+        vm.QueuePictureSignals = false;
+        vm.Picture(hud);
+        vm.Picture(hud);
+        Check(signals == 2 && !vm.HasQueuedPictures(), "The direct picture signal must deliver both draws");
+        vm.QueuePictureSignals = true;
+        CheckRepaint("Returning to queued mode");
+        vm.TrackPicturesOnly = true;
+        vm.Picture(hud);
+        vm.Picture(hud);
+        Check(DrainPictureCount(vm) == 2, "Track-only mode must retain repeated commands");
+        vm.TrackPicturesOnly = false;
+        CheckRepaint("Leaving track-only mode");
+        vm.EmitPictureSignals = false;
+        vm.Picture(hud);
+        Check(!vm.HasQueuedPictures(), "Disabled emission must leave the queue empty");
+        vm.EmitPictureSignals = true;
+        CheckRepaint("Re-enabling emission");
+        vm.Picture(HudPicture(6010));
+        DrainPictureCount(vm);
+        vm.Effect(5, 20, [0, 0, 6001, 5999]);
+        vm.Picture(HudPicture(6010));
+        Check(!vm.HasQueuedPictures(), "Effects must leave unrelated slots cacheable");
+        CheckRepaint("Effect");
+        CheckRepaint("Persistent effect");
+        vm.ResetSessionState();
+        CheckRepaint("Session reset");
+        vm.Picture(hud);
+        Check(!vm.HasQueuedPictures(), "A session reset must discard stale effect state");
+        vm.QueueFree();
+    }
+
+    private void TestMultiSlotHudInvalidation()
+    {
+        var vm = new VmController();
+        AddChild(vm);
+        void DrawHud(int expected)
+        {
+            for (int slot = 6000; slot <= 6002; slot++) vm.Picture(HudPicture(slot));
+            Check(DrainPictureCount(vm) == expected, $"Expected {expected} HUD commands across three cached slots");
+        }
+        DrawHud(3);
+        DrawHud(0);
+        vm.InvalidateBridgedPictureCache();
+        DrawHud(3);
+        DrawHud(0);
+        vm.Teleport(0, 3, 1, 2, 0);
+        DrawHud(3);
+        DrawHud(0);
+        vm.Effect(5, 20, [0, 0, 6002, 6000]);
+        DrawHud(3);
+        DrawHud(3);
+        vm.QueueFree();
+    }
+
+    private void TestPictureStateSnapshot()
+    {
+        using var script = new GDScript
+        {
+            SourceCode = """
+                extends "res://presentation_gd/GameRoot.gd"
+                var callbacks := 0
+                func setup(controller: VmController):
+                    vm = controller
+                    stage = PictureStage.new()
+                    add_child(stage)
+                    _vm_has_queued_pic_queries = true
+                    _use_packed_pictures = true
+                    stage.track_picture(6001, 0, "", "", [0, 1, 1, 1, 255, 30, 40, 100], 0, 2)
+                    stage.track_picture(6002, 0, "", "", [0, 1, 1, 1, 255, 0, 4, 100, 0, 0, 0x02000000, 0, 0, 0, 0, 0], 0, 3)
+                func query(number: int, field: int, pointer: Vector2) -> Variant:
+                    callbacks += 1
+                    return _picture_state(number, field, pointer)
+                func alternate_pointer(count: int):
+                    for i in count:
+                        stage.begin_picture_state_snapshot(vm, Vector2(0.5 if i % 2 else 1.0, 4.5))
+                """,
+        };
+        Check(script.Reload() == Error.Ok, "The counting picture provider must load");
+        var root = script.New().AsGodotObject();
+        var vm = new VmController();
+        AddChild(vm);
+        root.Call("setup", vm);
+        var stage = root.Get("stage").AsGodotObject();
+        vm.SetPictureStateProvider(root, "query");
+        vm.Vm.RegisterProgram(Program.FromSlots(95002, "Picture queries", [Slot.Command(172)]));
+        var hud = HudPicture(file: "", text: "HUD", kind: 2);
+        vm.Picture(hud);
+        root.Call("_flush_pending_pictures");
+        var pointer = new Vector2(0.5f, 4.5f);
+        int Calls() => root.Get("callbacks").AsInt32();
+        void Step(Action probe, bool snapshot = true)
+        {
+            root.Set("callbacks", 0);
+            if (snapshot) stage.Call("begin_picture_state_snapshot", vm, pointer);
+            vm.BeginFrameInputWithKeyStatePacked(pointer.X, pointer.Y, false, false, false, 0, -1, 0, false, false, false);
+            vm.Vm.StepHook = (_, _) => probe();
+            vm.Vm.CreateInstance(95002);
+            vm.StepFrame();
+            vm.Vm.StepHook = null;
+        }
+
+        int[] fields = [0, 1, 2, 3, 4, 5, 10];
+        void QueryPictures()
+        {
+            Check(vm.PictureState(6099, 8) == -1 && vm.PictureState(6099, 9) == 0, "Missing picture hit and existence");
+            Check(vm.PictureState(6002, 8) == 0 && vm.PictureState(6002, 9) == 1, "Hidden picture hit and existence");
+            foreach (int field in fields)
+                Check(vm.PictureState(6099, field) == null, $"Missing picture field {field} must stay unanswered");
+            Check(vm.PictureState(6000, 9) == 1 && vm.PictureState(6001, 9) == 1 && !vm.HasSnapshotPolledHits(),
+                "Existence, missing and hidden queries must not poll");
+            Check(vm.PictureState(6001, 8) == 0 && !vm.SnapshotHitMatched(), "Visible miss must not match");
+            Check(vm.PictureState(6000, 8) == 1 && vm.PictureState(6000, 8) == 1, "Repeated visible hit");
+        }
+        void QueryGeometry()
+        {
+            foreach (int field in fields)
+            {
+                int? value = vm.PictureState(6000, field);
+                Check(value.HasValue && vm.PictureState(6000, field) == value, $"Live field {field} must be cached");
+            }
+        }
+        Step(() => { QueryPictures(); QueryGeometry(); }, snapshot: false);
+        int baseline = Calls();
+        Step(() =>
+        {
+            QueryPictures();
+            Check(Calls() == 0, "Clean hit, existence and absent geometry queries must avoid all callbacks");
+            QueryGeometry();
+        });
+        Check(baseline == 22 && Calls() == 7, $"Mixed query callbacks went from {baseline} to {Calls()}");
+        var polls = vm.TakeSnapshotPolledSlots();
+        Check(polls.Count == 2 && polls.Contains(6000) && polls.Contains(6001) && vm.SnapshotHitMatched(),
+            "Only distinct visible hit queries must reach the stage");
+        Check(!vm.HasSnapshotPolledHits() && vm.TakeSnapshotPolledSlots().Count == 0, "Poll drain is single use");
+        Check(vm.PictureState(6000, 8) == 1 && Calls() == 8, "Out-of-step queries must always use the provider");
+        Step(() =>
+        {
+            vm.Picture(hud);
+            Check(!vm.HasQueuedPictures() && vm.PictureState(6000, 8) == 1 && Calls() == 0,
+                "A suppressed static HUD redraw must leave its snapshot clean");
+            void Mutate(PictureCmd cmd, int hit, int exists)
+            {
+                int before = Calls();
+                vm.Picture(cmd);
+                Check(vm.PictureState(6000, 9) == 1 && Calls() == before && vm.HasQueuedPictureForSlot(cmd.Number),
+                    $"{cmd.Action} must leave unrelated slots clean and the command pending");
+                Check(vm.PictureState(cmd.Number, 8) == hit && vm.PictureState(cmd.Number, 9) == exists
+                    && Calls() == before + 2 && !vm.HasQueuedPictures(), $"{cmd.Action} must flush and query fresh state");
+            }
+            Mutate(HudPicture(6003, file: "", text: "new", kind: 2), 1, 1);
+            Mutate(HudPicture(6003, PictureAction.Move, file: "", args: [0, 1, 1, 1, 255, 30, 40, 100]), 0, 1);
+            Mutate(HudPicture(6003, PictureAction.Erase, args: [0]), -1, 0);
+        });
+        vm.Picture(HudPicture(6004, file: "", text: "pending", kind: 2));
+        Step(() => Check(vm.PictureState(6000, 9) == 1 && vm.PictureState(6004, 8) == 1
+            && Calls() == 1 && !vm.HasQueuedPictures(), "A command pending at frame start must bypass only its slot"));
+
+        void CheckInvalidation(Action invalidate, string reason)
+        {
+            Step(() =>
+            {
+                Check(vm.PictureState(6000, 8) == 1 && Calls() == 0, $"Clean hit before {reason}");
+                invalidate();
+                vm.PictureState(6001, 9);
+                Check(Calls() == 1 && vm.HasSnapshotPolledHits() && vm.SnapshotHitMatched(),
+                    $"{reason} must invalidate all answers and retain earlier polls");
+            });
+        }
+        CheckInvalidation(() => vm.Picture(HudPicture(6003, PictureAction.Erase, args: [0, 0, 0, 6004], span: true)), "span");
+        root.Call("_flush_pending_pictures");
+        CheckInvalidation(() => vm.Effect(5, 20, [0, 0, 6003, 6004]), "effect");
+        CheckInvalidation(() => vm.Transition(0, 1), "transition");
+        CheckInvalidation(() => vm.ChangeColor(0, 1), "color change");
+        CheckInvalidation(() => vm.Teleport(0, 3, 1, 2, 0), "teleport");
+        CheckInvalidation(() => vm.SetPointer(1, pointer.Y), "pointer change");
+        CheckInvalidation(vm.InvalidatePictureStateCache, "cache clear");
+        CheckInvalidation(() => vm.SetPictureStateProvider(root, "query"), "provider replacement");
+        Step(() => Check(vm.PictureState(6001, 9) == 1 && Calls() == 1 && !vm.HasSnapshotPolledHits()
+            && !vm.SnapshotHitMatched(), "A step without a snapshot cannot reuse previous answers or polls"), snapshot: false);
+
+        pointer.X = 1;
+        Step(() => Check(vm.PictureState(6000, 8) == 0 && Calls() == 0 && vm.HasSnapshotPolledHits()
+            && !vm.SnapshotHitMatched(), "Crossing the right edge must update the snapshot without a live call"));
+        pointer.X = 0.5f;
+        Step(() => Check(vm.PictureState(6000, 8) == 1 && Calls() == 0 && vm.SnapshotHitMatched(),
+            "Crossing back must restore the snapshot hit"));
+        int[] pairs = [6000, 2, 6001, 1, 6002, 0];
+        using var alternate = new StringName("alternate_pointer");
+        Variant[] iterations = [1000];
+        root.Call(alternate, iterations);
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        root.Call(alternate, iterations);
+        long crossing = GC.GetAllocatedBytesForCurrentThread() - start;
+        Check(crossing == 0, $"Alternating pointer snapshot pushes allocated {crossing} managed bytes");
+        Step(() =>
+        {
+            void Poll()
+            {
+                vm.BeginFramePictureStateSnapshot(pairs, pointer.X, pointer.Y);
+                vm.PictureState(6000, 8);
+                vm.PictureState(6001, 8);
+                vm.TakeSnapshotPolledSlots();
+            }
+            Poll();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++) Poll();
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Check(allocated == 0 && Calls() == 0, $"Snapshot polling allocated {allocated} managed bytes or called the provider");
+        });
+        root.Free();
+        vm.QueueFree();
     }
 
     private void TestLanPeerClientCancelHungStream()
@@ -2596,6 +2937,9 @@ public partial class PresentationTest : Node
     private void RunPacingVfsAndRedactionRegressions()
     {
         TestWindowsFramePacingSpinLead();
+        TestSpinOnlyFrameDecay();
+        TestLateFrameSchedule();
+        TestFramePacingAcquisition();
         TestWindowsFramePacingConcurrentDisposeStress();
         TestPathRedactorRuntimeCredentialsAndEnvDirs();
         TestMediaPakReaderConcurrentErrorIsolationAndStrictUtf8();
@@ -2625,6 +2969,89 @@ public partial class PresentationTest : Node
         for (int i = 0; i < 600; i++)
             lead = WindowsFramePacing.NextSpinLeadSeconds(lead, 0, frequency);
         Check(lead == 0.00040, "Accurate timer wakes reach the minimum spin lead after a stall");
+    }
+
+    private void TestSpinOnlyFrameDecay()
+    {
+        const long frequency = 1_000_000, remaining = frequency / 120 - 6000;
+        var schedule = new WindowsFramePacing.FrameSchedule();
+        schedule.Reset(1, 120);
+        schedule.FinishWait(1, 1, frequency, 2500);
+        Check(schedule.SpinLeadSeconds == 0.0025, "A late timer wake must still raise the spin lead immediately");
+        using var timer = new Microsoft.Win32.SafeHandles.SafeWaitHandle(IntPtr.Zero, ownsHandle: false);
+        for (int i = 0; i < 30; i++)
+        {
+            double previous = schedule.SpinLeadSeconds;
+            long leadTicks = (long)(previous * frequency);
+            if (leadTicks < remaining) break;
+            long? sample = WindowsFramePacing.WaitForTimer(timer, remaining, leadTicks, 8333, frequency);
+            schedule.FinishWait(8333, 8333, frequency, sample);
+            Check(sample == 0 && schedule.SpinLeadSeconds < previous && schedule.SpinLeadSeconds > previous * 0.95,
+                "Skipping timer sleep must gradually relax the spin lead");
+        }
+        Check(schedule.SpinLeadSeconds * frequency < remaining, "At 120 FPS a 6 ms workload must regain timer sleep");
+    }
+
+    private void TestLateFrameSchedule()
+    {
+        const long frequency = 1_200_000, anchor = 100_000, period = frequency / 120;
+        foreach (long late in new[] { 0L, 100, period / 2, period / 2 + 1 })
+        {
+            var pre = new WindowsFramePacing.FrameSchedule();
+            pre.Reset(anchor, 120);
+            var post = pre;
+            long now = anchor + period + late;
+            Check(!pre.TryBeginFrame(now, 120, frequency, out _), "An expired deadline must skip waiting");
+            Check(post.TryBeginFrame(anchor + 1, 120, frequency, out long deadline), "An early frame must wait");
+            post.FinishWait(now, deadline, frequency, null);
+            bool reset = late > period / 2;
+            Check(pre.AnchorTicks == (reset ? now : anchor + late) && pre.FrameIndex == (reset ? 0 : 1)
+                && post.AnchorTicks == pre.AnchorTicks && post.FrameIndex == pre.FrameIndex,
+                $"Late by {late} ticks must adjust both schedules identically");
+            Check(post.TryBeginFrame(now, 120, frequency, out long next) && next == now + period,
+                $"Late by {late} ticks must leave a full period before the next deadline");
+        }
+    }
+
+    private void TestFramePacingAcquisition()
+    {
+        using var script = new GDScript
+        {
+            SourceCode = """
+                extends RefCounted
+                var succeeds := true
+                var resets := 0
+                var releases := 0
+                func Acquire(): return succeeds
+                func ResetSchedule(): resets += 1
+                func Release(): releases += 1
+                """,
+        };
+        Check(script.Reload() == Error.Ok, "Frame pacing stub must load");
+        using var pacer = script.New().AsGodotObject();
+        var root = GD.Load<GDScript>("res://presentation_gd/GameRoot.gd").New().AsGodotObject();
+        int originalFps = Engine.MaxFps;
+        try
+        {
+            root.Set("_frame_pacing", pacer);
+            var prefs = root.Get("_prefs").AsGodotObject();
+            var policy = prefs.Get("_active_pacing_policy").AsGodotDictionary();
+            policy["use_win_timer_period"] = true;
+            policy["use_win_pacer"] = true;
+            root.Call("_sync_frame_pacing_and_interp");
+            Check(pacer.Get("resets").AsInt32() == 1 && pacer.Get("releases").AsInt32() == 0,
+                "Acquiring the timer period must reset the schedule");
+            pacer.Set("succeeds", false);
+            root.Call("_sync_frame_pacing_and_interp");
+            Check(pacer.Get("resets").AsInt32() == 1 && pacer.Get("releases").AsInt32() == 1
+                && !prefs.Call("should_use_windows_frame_pacer").AsBool(),
+                "Failed acquisition must release the timer and disable managed waits without another reset");
+        }
+        finally
+        {
+            root.Free();
+            Engine.MaxFps = originalFps;
+        }
     }
 
     private void TestWindowsFramePacingConcurrentDisposeStress()
