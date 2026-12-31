@@ -41,11 +41,15 @@ func run_suite() -> bool:
 			if not _write_bytes(binary_path, programs.slice(0, length)) \
 					or script.missing_data_files_in(br_dir) != missing_programs:
 				failures.append("program readiness accepted truncation at byte %d" % length)
-		for offset in [0, 8, 12, 19, 23, 24, 28, 36, 44, 52, 60, 64, 94, 102, 122, 130, 138]:
+		for offset in [0, 8, 12, 19, 23, 24, 28, 36, 44, 52, 60, 74, 83, 94, 102, 122, 130, 138]:
 			var corrupt := programs.duplicate()
 			corrupt[offset] ^= 0xff
 			if not _write_bytes(binary_path, corrupt) or script.missing_data_files_in(br_dir) != missing_programs:
 				failures.append("program readiness accepted corruption at byte %d" % offset)
+		var non_utf8_payload := programs.duplicate()
+		non_utf8_payload[64] ^= 0xff
+		if not _write_bytes(binary_path, non_utf8_payload) or not script.missing_data_files_in(br_dir).is_empty():
+			failures.append("cold-start program readiness must validate pool framing without scanning string payload UTF-8 bytes")
 		programs.append(0)
 		if not _write_bytes(binary_path, programs) or script.missing_data_files_in(br_dir) != missing_programs:
 			failures.append("program readiness accepted trailing payload bytes")

@@ -72,42 +72,8 @@ static func mods_dir() -> String:
 	return resolve_mods_dir(is_android(), is_ios(), package_root(), user_mods)
 
 
-static func _is_valid_utf8(bytes: PackedByteArray, start: int, size: int) -> bool:
-	var i := start
-	var stop := start + size
-	while i < stop:
-		var b0 := bytes[i]
-		if b0 <= 0x7F:
-			i += 1
-		elif b0 >= 0xC2 and b0 <= 0xDF:
-			if i + 1 >= stop or bytes[i + 1] < 0x80 or bytes[i + 1] > 0xBF:
-				return false
-			i += 2
-		elif b0 >= 0xE0 and b0 <= 0xEF:
-			if i + 2 >= stop:
-				return false
-			var b1 := bytes[i + 1]
-			var b2 := bytes[i + 2]
-			if (b0 == 0xE0 and b1 < 0xA0) or (b0 == 0xED and b1 > 0x9F) \
-					or b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
-				return false
-			i += 3
-		elif b0 >= 0xF0 and b0 <= 0xF4:
-			if i + 3 >= stop:
-				return false
-			var b1 := bytes[i + 1]
-			var b2 := bytes[i + 2]
-			var b3 := bytes[i + 3]
-			if (b0 == 0xF0 and b1 < 0x90) or (b0 == 0xF4 and b1 > 0x8F) \
-					or b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
-				return false
-			i += 4
-		else:
-			return false
-	return true
-
-
 static func _valid_program_pool(metadata: PackedByteArray, strings: int, pool_size: int) -> bool:
+	# Cold-start readiness checks only length-prefix framing; pack/audit and ProgramBinaryCodec validate UTF-8.
 	var pos := 0
 	for i in range(strings):
 		if pos + 4 > pool_size:
@@ -115,8 +81,6 @@ static func _valid_program_pool(metadata: PackedByteArray, strings: int, pool_si
 		var size := metadata.decode_s32(pos)
 		pos += 4
 		if size < 0 or size > 1024 * 1024 or pos + size > pool_size:
-			return false
-		if not _is_valid_utf8(metadata, pos, size):
 			return false
 		pos += size
 	return pos == pool_size
