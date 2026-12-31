@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import tempfile
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO, NoReturn
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOOLS_DIR = SCRIPT_DIR.parent
@@ -42,6 +44,10 @@ MEDIA_BLOB_SUFFIX = ".blob.cfb"
 FONT_PAK_NAMES = {"lolita.ttf", "data/lolita.ttf"}
 GAME_DATA_FILES = ("manifest.json", "programs.json", "database.json", "map_tiles.json")
 BROTLI_GAME_DATA_FILES = set(brotli_json.BROTLI_JSON_NAMES)
+LWSBIN_HEADER = struct.Struct("<8sIIiiiqqqq")
+COMMON_INDEX = struct.Struct("<iqi16xI")
+MAP_INDEX = struct.Struct("<iqi")
+MIB = 1024 * 1024
 PROJECT_FILES = ("CDataBase.project", "DataBase.project", "SysDatabase.project")
 FORBIDDEN_SAVE_RE = re.compile(r"^(savedata.*\.sav(\.prev)?|save_\d+\.json|quicksave\.json|system\.json|.*\.(rpgsave|rvdata2|rxdata))(\.bak)?$", re.I)
 FORBIDDEN_APK_PREFIXES = (
@@ -61,7 +67,7 @@ FORBIDDEN_APK_PREFIXES = (
 )
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     print(f"error: {message}", file=sys.stderr)
     raise SystemExit(1)
 
@@ -125,20 +131,128 @@ def apk_pak_has_font(zf: zipfile.ZipFile, entry: str) -> bool:
         return False
 
 
+def _read_lwsbin_index(stream: BinaryIO, length: int) -> tuple[bytes, bytes]:
+    """Validate the boot index and leave the stream at the first record."""
+    header = stream.read(LWSBIN_HEADER.size)
+    if len(header) != LWSBIN_HEADER.size:
+        raise ValueError("truncated programs.lwsbin header")
+    magic, version, flags, strings, events, maps, pool_at, events_at, maps_at, data_at = LWSBIN_HEADER.unpack(header)
+    if (magic, version, flags) != (b"LWSBIN01", 1, 0):
+        raise ValueError("invalid programs.lwsbin header")
+    if not (
+        0 <= strings <= 512 * 1024 and 0 <= events <= 65_536 and 0 <= maps <= min(strings, 16_384)
+        and pool_at == LWSBIN_HEADER.size and strings * 4 <= events_at - pool_at <= 32 * MIB
+        and maps_at == events_at + events * COMMON_INDEX.size
+        and data_at == maps_at + maps * MAP_INDEX.size and 0 <= length - data_at <= 32 * MIB
+    ):
+        raise ValueError("invalid programs.lwsbin section boundaries")
+
+    metadata = stream.read(data_at - pool_at)
+    if len(metadata) != data_at - pool_at:
+        raise ValueError("truncated programs.lwsbin metadata")
+    pos = 0
+    pool_size = events_at - pool_at
+    for _ in range(strings):
+        if pos + 4 > pool_size:
+            raise ValueError("truncated programs.lwsbin string length")
+        size, = struct.unpack_from("<i", metadata, pos)
+        pos += 4
+        if not 0 <= size <= MIB or pos + size > pool_size:
+            raise ValueError("invalid programs.lwsbin string bounds")
+        try:
+            metadata[pos:pos + size].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid programs.lwsbin UTF-8") from exc
+        pos += size
+    if pos != pool_size:
+        raise ValueError("invalid programs.lwsbin pool size")
+
+    next_offset = data_at
+    for count, layout, minimum in ((events, COMMON_INDEX, 4), (maps, MAP_INDEX, 5)):
+        previous = None
+        for _ in range(count):
+            row = layout.unpack_from(metadata, pos)
+            record_id, offset, size = row[:3]
+            if previous is not None and record_id <= previous:
+                raise ValueError("invalid programs.lwsbin index order")
+            if offset != next_offset or not minimum <= size <= 16 * MIB or offset + size > length:
+                raise ValueError("invalid programs.lwsbin record extent")
+            # Map filenames own the first maps string IDs. Only events store a title ID.
+            if layout is COMMON_INDEX and row[3] >= strings:
+                raise ValueError("invalid programs.lwsbin title string ID")
+            previous = record_id
+            next_offset += size
+            pos += layout.size
+    if next_offset != length:
+        raise ValueError("invalid programs.lwsbin payload size")
+    return header, metadata
+
+
+def validate_lwsbin_bytes(data: bytes) -> None:
+    _read_lwsbin_index(io.BytesIO(data), len(data))
+
+
+def validate_lwsbin_file(path: Path) -> None:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("programs.lwsbin must be a regular file")
+    with path.open("rb") as stream:
+        _read_lwsbin_index(stream, os.fstat(stream.fileno()).st_size)
+
+
+def _json_sources(game_data: Path, name: str) -> list[Path]:
+    candidates = [game_data / name]
+    if name in BROTLI_GAME_DATA_FILES:
+        candidates.append(game_data / (name + ".br"))
+    return sorted((p for p in candidates if p.is_file() and p.stat().st_size),
+                  key=lambda p: (p.stat().st_mtime_ns, p.suffix == ".br"), reverse=True)
+
+
+def _valid_program_json(path: Path) -> bool:
+    try:
+        raw = path.read_bytes()
+        if path.suffix == ".br":
+            raw = brotli_json.decompress_bytes(raw)
+        return isinstance(json.loads(raw.decode("utf-8")), dict)
+    except Exception:  # Brotli providers have different exceptions for malformed input.
+        return False
+
+
 def _program_source(game_data: Path) -> Path:
-    source = game_data / "programs.json"
+    sources = _json_sources(game_data, "programs.json")
     binary = game_data / "programs.lwsbin"
     try:
         info = binary.lstat()
     except FileNotFoundError:
-        return source
+        if sources:
+            return sources[0]
+        raise ValueError("missing or empty programs.json(.br) or programs.lwsbin") from None
     if stat.S_ISLNK(info.st_mode):
-        fail("refusing symlink programs.lwsbin")
+        raise ValueError("refusing symlink programs.lwsbin")
     if not stat.S_ISREG(info.st_mode) or not info.st_size:
-        fail("invalid or empty programs.lwsbin")
-    if source.exists() and info.st_mtime_ns < source.stat().st_mtime_ns:
-        return source
+        raise ValueError("invalid or empty programs.lwsbin")
+    try:
+        validate_lwsbin_file(binary)
+    except ValueError as exc:
+        for source in sources:
+            if _valid_program_json(source):
+                return source
+        raise ValueError(f"{exc}, no valid programs.json(.br) fallback") from exc
+    if sources and info.st_mtime_ns < sources[0].stat().st_mtime_ns:
+        return sources[0]
     return binary
+
+
+def game_data_sources(game_data: Path) -> list[Path]:
+    sources = []
+    for name in GAME_DATA_FILES:
+        if name == "programs.json":
+            sources.append(_program_source(game_data))
+            continue
+        candidates = _json_sources(game_data, name)
+        if not candidates:
+            raise ValueError(f"missing or empty game_data file: {name}")
+        sources.append(candidates[0])
+    return sources
 
 
 def collect_plan(
@@ -152,10 +266,13 @@ def collect_plan(
     items: list[tuple[str, Path, bool]] = []
     gd = game_data_dir.resolve()
     wa = work_all_dir.resolve()
-    for name in GAME_DATA_FILES:
-        src = _program_source(gd) if name == "programs.json" else gd / name
-        if not src.is_file() or src.stat().st_size <= 0:
-            fail(f"missing or empty game_data file: {src}")
+    try:
+        sources = game_data_sources(gd)
+    except ValueError as exc:
+        fail(str(exc))
+    except OSError:
+        fail("cannot read game_data files")
+    for src in sources:
         items.append((f"game_data/{src.name}", src, src.name in BROTLI_GAME_DATA_FILES))
 
     for name in PROJECT_FILES:
@@ -267,6 +384,11 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 size_bytes = len(raw)
             else:
                 shutil.copy2(src, dst)
+                if logical == "game_data/programs.lwsbin":
+                    try:
+                        validate_lwsbin_file(dst)
+                    except ValueError as exc:
+                        fail(str(exc))
                 with dst.open("rb") as fh:
                     for chunk in iter(lambda: fh.read(1 << 20), b""):
                         digest_h.update(chunk)
@@ -370,6 +492,8 @@ def _verify_program_index(zf: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]
         raise ValueError(f"missing or invalid sha256 for {logical}")
     digest = hashlib.sha256()
     with zf.open(info) as blob:
+        for section in _read_lwsbin_index(blob, info.file_size):
+            digest.update(section)
         for chunk in iter(lambda: blob.read(1 << 20), b""):
             digest.update(chunk)
         if blob.tell() != info.file_size:

@@ -72,6 +72,104 @@ static func mods_dir() -> String:
 	return resolve_mods_dir(is_android(), is_ios(), package_root(), user_mods)
 
 
+static func _is_valid_utf8(bytes: PackedByteArray, start: int, size: int) -> bool:
+	var i := start
+	var stop := start + size
+	while i < stop:
+		var b0 := bytes[i]
+		if b0 <= 0x7F:
+			i += 1
+		elif b0 >= 0xC2 and b0 <= 0xDF:
+			if i + 1 >= stop or bytes[i + 1] < 0x80 or bytes[i + 1] > 0xBF:
+				return false
+			i += 2
+		elif b0 >= 0xE0 and b0 <= 0xEF:
+			if i + 2 >= stop:
+				return false
+			var b1 := bytes[i + 1]
+			var b2 := bytes[i + 2]
+			if (b0 == 0xE0 and b1 < 0xA0) or (b0 == 0xED and b1 > 0x9F) \
+					or b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+				return false
+			i += 3
+		elif b0 >= 0xF0 and b0 <= 0xF4:
+			if i + 3 >= stop:
+				return false
+			var b1 := bytes[i + 1]
+			var b2 := bytes[i + 2]
+			var b3 := bytes[i + 3]
+			if (b0 == 0xF0 and b1 < 0x90) or (b0 == 0xF4 and b1 > 0x8F) \
+					or b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+				return false
+			i += 4
+		else:
+			return false
+	return true
+
+
+static func _valid_program_pool(metadata: PackedByteArray, strings: int, pool_size: int) -> bool:
+	var pos := 0
+	for i in range(strings):
+		if pos + 4 > pool_size:
+			return false
+		var size := metadata.decode_s32(pos)
+		pos += 4
+		if size < 0 or size > 1024 * 1024 or pos + size > pool_size:
+			return false
+		if not _is_valid_utf8(metadata, pos, size):
+			return false
+		pos += size
+	return pos == pool_size
+
+
+static func _valid_program_binary(path: String) -> bool:
+	const HEADER := 60
+	const EVENT_ROW := 36
+	const MAP_ROW := 16
+	const MIB := 1024 * 1024
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null or file.get_length() < HEADER:
+		return false
+	var length := file.get_length()
+	var header := file.get_buffer(HEADER)
+	if header.size() != HEADER or header.slice(0, 8) != "LWSBIN01".to_ascii_buffer() \
+			or header.decode_u32(8) != 1 or header.decode_u32(12) != 0:
+		return false
+	var strings := header.decode_u32(16)
+	var events := header.decode_u32(20)
+	var maps := header.decode_u32(24)
+	var events_at := header.decode_s64(36)
+	var maps_at := header.decode_s64(44)
+	var data_at := header.decode_s64(52)
+	if strings > 512 * 1024 or events > 65536 or maps > 16384 or maps > strings \
+			or header.decode_s64(28) != HEADER or events_at < HEADER + strings * 4 \
+			or events_at > HEADER + 32 * MIB or maps_at != events_at + events * EVENT_ROW \
+			or data_at != maps_at + maps * MAP_ROW or data_at > length or length - data_at > 32 * MIB:
+		return false
+	var metadata := file.get_buffer(data_at - HEADER)
+	file.close()
+	var pos := events_at - HEADER
+	if metadata.size() != data_at - HEADER or not _valid_program_pool(metadata, strings, pos):
+		return false
+	var next_offset := data_at
+	var previous := 0
+	for i in range(events + maps):
+		var is_event := i < events
+		var record_id := metadata.decode_s32(pos)
+		var size := metadata.decode_s32(pos + 12)
+		if i != 0 and i != events and record_id <= previous:
+			return false
+		if metadata.decode_s64(pos + 4) != next_offset or size < (4 if is_event else 5) \
+				or size > 16 * MIB or size > length - next_offset:
+			return false
+		if is_event and metadata.decode_u32(pos + 32) >= strings:
+			return false
+		previous = record_id
+		next_offset += size
+		pos += EVENT_ROW if is_event else MAP_ROW
+	return next_offset == length
+
+
 static func missing_data_files_in(base_dir: String) -> Array[String]:
 	var missing: Array[String] = []
 	for name in DATA_FILES:
@@ -80,7 +178,7 @@ static func missing_data_files_in(base_dir: String) -> Array[String]:
 			continue
 		if name in BROTLI_CAPABLE_FILES and FileAccess.file_exists(path + ".br"):
 			continue
-		if name == "programs.json" and FileAccess.file_exists(base_dir.path_join("programs.lwsbin")):
+		if name == "programs.json" and _valid_program_binary(base_dir.path_join("programs.lwsbin")):
 			continue
 		missing.append(path)
 	return missing

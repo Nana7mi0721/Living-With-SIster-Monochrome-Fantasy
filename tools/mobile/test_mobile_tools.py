@@ -24,6 +24,8 @@ from unittest import mock
 MOBILE_DIR = Path(__file__).resolve().parent
 TOOLS_DIR = MOBILE_DIR.parent
 REPO_ROOT = TOOLS_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 if str(MOBILE_DIR) not in sys.path:
     sys.path.insert(0, str(MOBILE_DIR))
 if str(TOOLS_DIR) not in sys.path:
@@ -45,6 +47,15 @@ import run_godot_test  # noqa: E402
 import strip_android_static_libs  # noqa: E402
 import sync_release_icons  # noqa: E402
 import windows_pe  # noqa: E402
+from converter.export.programs import encode_lwsbin  # noqa: E402
+
+
+def _program_binary() -> bytes:
+    return encode_lwsbin({
+        "common_events": [{"id": 9, "title": "Start", "slots": [{"op": 0}]}, {"id": 11, "title": "終了"}],
+        "maps": [{"id": 1, "file": "Map001.mps", "name": "Map", "width": 10, "height": 12},
+                 {"id": 2, "file": "Map002.mps", "name": "広場", "width": 8, "height": 8}],
+    })
 
 
 def _make_fake_payload(root: Path, include_font: bool = True) -> tuple[Path, Path]:
@@ -198,12 +209,39 @@ def _build_synthetic_pe32_plus(trailing_pck: bytes = b"", lang_ids: tuple[int, .
 
 
 class MobileToolsTest(unittest.TestCase):
+    def test_program_binary_checks_pool_and_record_tables(self) -> None:
+        data = _program_binary()
+        android_data.validate_lwsbin_bytes(data)
+        strings, = struct.unpack_from("<i", data, 16)
+        pool, events, maps, payload = struct.unpack_from("<4q", data, 28)
+        for field, fmt, offset, value in (
+            ("magic", "B", 0, 0), ("version", "I", 8, 2), ("flags", "I", 12, 1),
+            ("negative strings", "i", 16, -1), ("strings", "i", 16, 524289),
+            ("events", "i", 20, 65537), ("maps", "i", 24, 16385),
+            ("map names", "i", 16, 1), ("pool offset", "q", 28, 61),
+            ("event offset", "q", 36, events + 1), ("map offset", "q", 44, maps - 1),
+            ("data offset", "q", 52, payload + 1), ("extra pool bytes", "i", 16, strings - 1),
+            ("missing string", "i", 16, strings + 1), ("negative size", "i", pool, -1),
+            ("string overflow", "i", pool, events - pool), ("UTF-8", "B", pool + 4, 255),
+            ("duplicate event", "i", events + 36, 9), ("unordered maps", "i", maps + 16, 0),
+            ("event gap", "q", events + 4, payload + 1), ("map overlap", "q", maps + 4, payload),
+            ("short event", "i", events + 12, 3), ("short map", "i", maps + 12, 4),
+            ("title ID", "I", events + 32, strings),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "programs.lwsbin"):
+                damaged = bytearray(data)
+                struct.pack_into("<" + fmt, damaged, offset, value)
+                android_data.validate_lwsbin_bytes(bytes(damaged))
+        for invalid in (data[:10], data[:payload - 1], data[:-1], data + b"x"):
+            with self.subTest(length=len(invalid)), self.assertRaisesRegex(ValueError, "programs.lwsbin"):
+                android_data.validate_lwsbin_bytes(invalid)
+
     def test_android_fresh_program_index_replaces_json_and_is_seekable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gd, wa = _make_fake_payload(root / "src")
             binary = gd / "programs.lwsbin"
-            data = struct.pack("<8s5I4Q", b"LWSBIN01", 1, 0, 0, 0, 0, 60, 60, 60, 60)
+            data = _program_binary()
             binary.write_bytes(data)
             stamp = (gd / "programs.json").stat().st_mtime_ns
             os.utime(binary, ns=(stamp, stamp))
@@ -256,7 +294,7 @@ class MobileToolsTest(unittest.TestCase):
             gd, wa = _make_fake_payload(root / "src")
             (gd / "programs.json").unlink()
             binary = gd / "programs.lwsbin"
-            binary.write_bytes(b"program index")
+            binary.write_bytes(_program_binary())
             dest = root / "stage"
             self.assertIn(("game_data/programs.lwsbin", binary, False), android_data.collect_plan(gd, wa))
             self.assertEqual(android_data.main([
@@ -269,6 +307,60 @@ class MobileToolsTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 android_data.collect_plan(gd, wa)
 
+    def test_android_corrupt_index_requires_valid_json_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            binary = gd / "programs.lwsbin"
+            source = gd / "programs.json"
+            plain = source.read_bytes()
+            source.unlink()
+            data = _program_binary()
+            for damaged in (data[:10], data[:-1], b"X" + data[1:], data + b"x"):
+                with self.subTest(length=len(damaged)):
+                    binary.write_bytes(damaged)
+                    with mock.patch("sys.stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit):
+                        android_data.collect_plan(gd, wa)
+                    self.assertIn("programs.lwsbin", errors.getvalue())
+                    self.assertFalse(env_check.android_game_data_ready(gd.parent))
+            for fallback, content in ((source, plain), (gd / "programs.json.br", brotli_json.compress_bytes(plain))):
+                with self.subTest(fallback=fallback.name):
+                    fallback.write_bytes(content)
+                    stamp = fallback.stat().st_mtime_ns
+                    os.utime(binary, ns=(stamp, stamp))
+                    plan = android_data.collect_plan(gd, wa)
+                    self.assertIn((f"game_data/{fallback.name}", fallback, fallback == source), plan)
+                    self.assertNotIn(binary, [src for _, src, _ in plan])
+                    self.assertTrue(env_check.android_game_data_ready(gd.parent))
+                    dest = root / "stage"
+                    self.assertEqual(android_data.main([
+                        "stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+                    ]), 0)
+                    self.assertEqual(list((dest / "game_data").glob("programs.*")),
+                                     [dest / "game_data" / (fallback.name + ".blob")])
+                    fallback.unlink()
+            source.write_bytes(b"{")
+            binary.write_bytes(data[:-1])
+            for stamp in (source.stat().st_mtime_ns, 1_000_000_000):
+                os.utime(binary, ns=(stamp, stamp))
+                with self.subTest(stamp=stamp), self.assertRaises(SystemExit):
+                    android_data.collect_plan(gd, wa)
+
+    def test_android_stage_rechecks_selected_binary_before_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            binary = gd / "programs.lwsbin"
+            binary.write_bytes(_program_binary())
+            plan = android_data.collect_plan(gd, wa)
+            binary.write_bytes(binary.read_bytes()[:-1])
+            dest = root / "stage"
+            with mock.patch.object(android_data, "collect_plan", return_value=plan), self.assertRaises(SystemExit):
+                android_data.main([
+                    "stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+                ])
+            self.assertFalse(dest.exists())
+
     def test_android_absent_or_stale_program_index_uses_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -278,7 +370,7 @@ class MobileToolsTest(unittest.TestCase):
             binary = gd / "programs.lwsbin"
             for stale in (False, True):
                 if stale:
-                    binary.write_bytes(b"old index")
+                    binary.write_bytes(_program_binary())
                     os.utime(binary, (1, 1))
                 for brotli in (False, True):
                     with self.subTest(stale=stale, brotli=brotli):
@@ -300,7 +392,7 @@ class MobileToolsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gd, wa = _make_fake_payload(root / "src")
-            data = b"program index"
+            data = _program_binary()
             (gd / "programs.lwsbin").write_bytes(data)
             dest = root / "stage"
             self.assertEqual(android_data.main([
@@ -329,6 +421,7 @@ class MobileToolsTest(unittest.TestCase):
                 ("truncated", [index], data[:-1], 1),
                 ("wrong size", [dict(index, bytes=len(data) + 1)], data, 1),
                 ("same-size corruption", [index], data.upper(), 1),
+                ("changed title", [index], data.replace(b"Start", b"Other"), 1),
                 ("missing digest", [{k: v for k, v in index.items() if k != "sha256"}], data, 1),
                 ("bad digest", [dict(index, sha256="z" * 64)], data, 1),
                 ("wrong staged path", [dict(index, staged="wrong.blob")], data, 1),
@@ -346,6 +439,16 @@ class MobileToolsTest(unittest.TestCase):
                     _build_valid_apk(apk, dest)
                     self.assertEqual(android_data.main(["verify-apk", str(apk)]), expected)
 
+            for damaged in (data[:10], data[:-1], b"X" + data[1:], data + b"x"):
+                with self.subTest(matching_digest=len(damaged)):
+                    blob.write_bytes(damaged)
+                    manifest["files"] = others + [dict(index, bytes=len(damaged), sha256=hashlib.sha256(damaged).hexdigest())]
+                    manifest_path.write_bytes(json.dumps(manifest).encode())
+                    _build_valid_apk(apk, dest)
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                        self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+                    self.assertIn("programs.lwsbin", output.getvalue())
+
     def test_verify_apk_json_fallback_cannot_mask_invalid_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -358,7 +461,7 @@ class MobileToolsTest(unittest.TestCase):
             manifest_path = dest / android_data.MANIFEST_FILENAME
             manifest = json.loads(manifest_path.read_bytes())
             logical = "game_data/programs.lwsbin"
-            data = b"index"
+            data = _program_binary()
             blob = dest / (logical + ".blob")
             blob.write_bytes(data)
             _build_valid_apk(apk, dest)
@@ -795,6 +898,34 @@ class MobileToolsTest(unittest.TestCase):
                     export_preset_template.patch_option(cfg, "Android", "version/code", bad_value, raw=True)
                 self.assertEqual(cm_raw.exception.code, 1)
             self.assertEqual(cfg.read_text(encoding="utf-8"), before)
+
+    def test_android_env_check_and_stage_accept_binary_with_brotli_data(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(env_check, "find_dotnet_bin", return_value=None),
+            mock.patch.object(env_check.toolchain_env, "find_dotnet_by_major", return_value=(None, [])),
+        ):
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root)
+            (gd / "programs.json").unlink()
+            binary = gd / "programs.lwsbin"
+            binary.write_bytes(_program_binary())
+            for name in ("database.json", "map_tiles.json"):
+                src = gd / name
+                (gd / (name + ".br")).write_bytes(brotli_json.compress_bytes(src.read_bytes()))
+                src.unlink()
+            rows, blockers = env_check.check_environment(root, target="android")
+            self.assertIn(("OK", "payload:game_data"), [(status, label) for status, label, _ in rows])
+            dest = root / "stage"
+            self.assertEqual(android_data.main([
+                "stage", "--allow-temp", "--brotli", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+            ]), 0)
+            for name in ("database.json.br", "map_tiles.json.br", "programs.lwsbin"):
+                self.assertEqual((dest / "game_data" / (name + ".blob")).read_bytes(), (gd / name).read_bytes())
+            binary.write_bytes(binary.read_bytes()[:-1])
+            rows, invalid_blockers = env_check.check_environment(root, target="android")
+            self.assertIn(("MISSING", "payload:game_data"), [(status, label) for status, label, _ in rows])
+            self.assertEqual(invalid_blockers, blockers + 1)
 
     def test_env_check_blockers_and_sdk_subdirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

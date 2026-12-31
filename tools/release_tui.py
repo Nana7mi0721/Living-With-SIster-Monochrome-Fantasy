@@ -361,6 +361,7 @@ def collect_environment(repo_root: Path, version: str = "", *, for_plan: bool = 
     media_info = inspect_media_pak(repo_root / "work/all/media.pak")
 
     gd_ok = all((repo_root / "game_data" / f).is_file() for f in env_check.REQUIRED_GAME_DATA)
+    android_gd_ok = env_check.android_game_data_ready(repo_root)
     proj_ok = all((repo_root / "work/all/BasicData" / f).is_file() for f in env_check.REQUIRED_PROJECTS)
     font_path = None
     for cand in (
@@ -421,6 +422,7 @@ def collect_environment(repo_root: Path, version: str = "", *, for_plan: bool = 
         "ios_icon_path": ios_icon_path if ios_icon_path.is_file() else None,
         "media_pak": media_info,
         "game_data_ok": gd_ok,
+        "android_game_data_ok": android_gd_ok,
         "projects_ok": proj_ok,
         "font_path": font_path,
         "loose_media_ready": loose_media_ready,
@@ -769,7 +771,10 @@ def validate_target_readiness(
 ) -> list[str]:
     blockers: list[str] = []
     blockers.extend(validate_config(cfg))
-    if not env_info["game_data_ok"]:
+    if target == "android":
+        if not env_info.get("android_game_data_ok", env_info["game_data_ok"]):
+            blockers.append("Android game_data 不完整或无效（需 programs.json、programs.json.br 或有效的 programs.lwsbin）")
+    elif not env_info["game_data_ok"]:
         blockers.append("game_data/*.json 不完整")
     if not env_info["projects_ok"]:
         blockers.append("work/all/BasicData/*.project 不完整")

@@ -19,7 +19,7 @@ from unittest import mock
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 MOBILE_DIR = TOOLS_DIR / "mobile"
-for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
+for _p in (str(REPO_ROOT), str(TOOLS_DIR), str(MOBILE_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -27,6 +27,7 @@ import pack_media  # noqa: E402
 import release_tui  # noqa: E402
 import toolchain_env  # noqa: E402
 import ios_inject_data  # noqa: E402
+from converter.export.programs import encode_lwsbin  # noqa: E402
 
 
 def _write_custom_engine_ipa(path: Path, pck: bytes = b"GDPC") -> None:
@@ -792,6 +793,34 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertEqual(reloaded.ios_engine_ipa, str(fetched_ipa))
             self.assertEqual(reloaded.version, "0.2.0")
             self.assertTrue(reloaded.win_installer)
+
+    def test_android_readiness_accepts_only_valid_binary_without_program_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            release_tui, "find_dotnet_by_major", return_value=("dotnet", ["9.0.0"])
+        ):
+            root = Path(tmp)
+            gd = root / "game_data"
+            gd.mkdir()
+            (gd / "manifest.json").write_bytes(b"{}")
+            (gd / "database.json").write_bytes(b"{}")
+            (gd / "map_tiles.json").write_bytes(b"{}")
+            data = encode_lwsbin({
+                "common_events": [{"id": 9, "title": "Start", "slots": [{"op": 0}]}],
+                "maps": [{"id": 1, "file": "Map001.mps", "name": "Map", "width": 10, "height": 12}],
+            })
+            cfg = release_tui.ReleaseConfig(version="0.1.0", android_mode="debug")
+            for payload, ready in ((data, True), (data[:10], False), (data[:-1], False), (b"X" + data[1:], False)):
+                with self.subTest(length=len(payload)):
+                    (gd / "programs.lwsbin").write_bytes(payload)
+                    env = release_tui.collect_environment(root, for_plan=True)
+                    env.update(projects_ok=True, media_pak={"exists": True, "error": ""}, godot="godot",
+                               templates_dir=root, java="java", keytool="keytool", android_sdk=root)
+                    self.assertFalse(env["game_data_ok"])
+                    blockers = release_tui.validate_target_readiness("android", cfg, env)
+                    if ready:
+                        self.assertEqual(blockers, [])
+                    else:
+                        self.assertTrue(any("programs.lwsbin" in item for item in blockers), blockers)
 
     def test_android_debug_vs_release_icon_policy_and_apk_png_support(self) -> None:
         from PIL import Image

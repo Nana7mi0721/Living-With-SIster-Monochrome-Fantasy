@@ -159,7 +159,11 @@ def audit(
         if not _nonempty_file(dist / rel):
             errors.append(f"missing or empty: {rel}")
 
+    binary = dist / "game_data/programs.lwsbin"
+    has_binary = binary.exists() or binary.is_symlink()
     for rel in BROTLI_OR_PLAIN_GAME_DATA:
+        if rel == "game_data/programs.json" and has_binary:
+            continue
         if not _nonempty_file(dist / rel) and not _nonempty_file(dist / f"{rel}.br"):
             errors.append(f"missing or empty: {rel} (or {rel}.br)")
 
@@ -206,6 +210,16 @@ def audit(
         except Exception as exc:  # noqa: BLE001
             errors.append(f"invalid game_data/manifest.json: {exc}")
             manifest = {}
+
+    if has_binary:
+        from mobile.android_data import validate_lwsbin_file
+
+        try:
+            validate_lwsbin_file(binary)
+        except ValueError as exc:
+            errors.append(f"game_data/programs.lwsbin: {exc}")
+        except OSError:
+            errors.append("unreadable game_data/programs.lwsbin")
 
     for rel_json in ("programs.json", "database.json", "map_tiles.json"):
         p = dist / "game_data" / rel_json

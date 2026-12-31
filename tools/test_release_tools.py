@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from converter.export.programs import encode_lwsbin
 from tools import brotli_json, extract_release_notes, generate_release_checksums, pack_media, release_audit
 from tools import visual_regression
 from tools.release import ios_packager, verify
@@ -444,6 +445,36 @@ class ReleaseToolsTest(unittest.TestCase):
             self.assertEqual(len(leaks), 2, leaks)
             self.assertTrue(any("custom_dir/leak.txt" in item for item in leaks), leaks)
             self.assertTrue(any("custom_dir/untracked_leak.java" in item for item in leaks), leaks)
+
+    def test_release_audit_dist_validates_binary_with_or_without_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            for name in release_audit.REQUIRED_FILES:
+                path = dist / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"{}")
+            pack_media.write_pak([("Lolita.ttf", b"font")], dist / "work/all/media.pak")
+            gd = dist / "game_data"
+            (gd / "database.json").write_bytes(b"{}")
+            (gd / "map_tiles.json").write_bytes(b"{}")
+            data = encode_lwsbin({
+                "common_events": [{"id": 9, "title": "Start", "slots": [{"op": 0}]}],
+                "maps": [{"id": 1, "file": "Map001.mps", "name": "Map", "width": 10, "height": 12}],
+            })
+            binary = gd / "programs.lwsbin"
+            for with_json in (False, True):
+                if with_json:
+                    (gd / "programs.json").write_bytes(b"{}")
+                for payload in (data, b"", data[:10], data[:-1], b"X" + data[1:], data + b"x"):
+                    with self.subTest(with_json=with_json, length=len(payload)):
+                        binary.write_bytes(payload)
+                        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                            result = release_audit.main(["--dist", str(dist)])
+                        if payload == data:
+                            self.assertEqual(result, 0, output.getvalue())
+                        else:
+                            self.assertEqual(result, 1)
+                            self.assertIn("game_data/programs.lwsbin", output.getvalue())
 
     def test_release_audit_dist_scans_text_files_for_privacy_leaks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

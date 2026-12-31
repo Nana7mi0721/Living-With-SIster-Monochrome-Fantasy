@@ -22,6 +22,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import toolchain_env  # noqa: E402
+from mobile import android_data  # noqa: E402
 
 REQUIRED_MONO_TEMPLATES = toolchain_env.REQUIRED_MONO_TEMPLATES
 REQUIRED_GAME_DATA = ("manifest.json", "programs.json", "database.json", "map_tiles.json")
@@ -30,6 +31,14 @@ REQUIRED_PROJECTS = ("CDataBase.project", "DataBase.project", "SysDatabase.proje
 
 def find_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def android_game_data_ready(repo_root: Path) -> bool:
+    try:
+        android_data.game_data_sources(repo_root / "game_data")
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def find_godot_bin() -> str | None:
@@ -424,10 +433,18 @@ def check_environment(
             add("INFO", "ios:host_note", f"host is {host_os}; engine IPA builds on macOS/CI (.github/workflows/ios-unsigned.yml), inject data locally with tools/inject_ios_data.sh")
 
     # 6. Game payload readiness
-    gd_ok = all((repo_root / "game_data" / f).is_file() for f in REQUIRED_GAME_DATA)
+    if target in ("all", "android"):
+        if not (repo_root / "game_data").is_dir():
+            add("WARN", "payload:game_data", "game_data missing")
+        elif android_game_data_ready(repo_root):
+            add("OK", "payload:game_data", "Android game_data ready")
+        else:
+            add("MISSING", "payload:game_data", "Android game_data incomplete or invalid", blocker=True)
+    else:
+        gd_ok = all((repo_root / "game_data" / f).is_file() for f in REQUIRED_GAME_DATA)
+        add("OK" if gd_ok else "WARN", "payload:game_data", "4/4 JSON present" if gd_ok else "game_data/*.json incomplete")
     pak_ok = (repo_root / "work/all/media.pak").is_file()
     proj_ok = all((repo_root / "work/all/BasicData" / f).is_file() for f in REQUIRED_PROJECTS)
-    add("OK" if gd_ok else "WARN", "payload:game_data", "4/4 JSON present" if gd_ok else "game_data/*.json incomplete")
     add("OK" if pak_ok else "WARN", "payload:media.pak", "present" if pak_ok else "work/all/media.pak missing")
     add("OK" if proj_ok else "WARN", "payload:projects", "3/3 *.project present" if proj_ok else "BasicData/*.project incomplete")
     try:

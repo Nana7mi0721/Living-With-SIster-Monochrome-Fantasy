@@ -31,10 +31,24 @@ func run_suite() -> bool:
 			failures.append("missing_data_files_in must accept .json.br payloads")
 		var binary_path := br_dir.path_join("programs.lwsbin")
 		DirAccess.remove_absolute(br_dir.path_join("programs.json.br"))
-		if not _write_bytes(binary_path, PackedByteArray([0x4c, 0x57, 0x53])):
+		var programs := _program_binary()
+		if not _write_bytes(binary_path, programs):
 			failures.append("binary readiness fixture write failed")
 		if not script.missing_data_files_in(br_dir).is_empty():
 			failures.append("programs.lwsbin alone must satisfy program readiness")
+		var missing_programs := [br_dir.path_join("programs.json")]
+		for length in [10, 59, 141, programs.size() - 1]:
+			if not _write_bytes(binary_path, programs.slice(0, length)) \
+					or script.missing_data_files_in(br_dir) != missing_programs:
+				failures.append("program readiness accepted truncation at byte %d" % length)
+		for offset in [0, 8, 12, 19, 23, 24, 28, 36, 44, 52, 60, 64, 94, 102, 122, 130, 138]:
+			var corrupt := programs.duplicate()
+			corrupt[offset] ^= 0xff
+			if not _write_bytes(binary_path, corrupt) or script.missing_data_files_in(br_dir) != missing_programs:
+				failures.append("program readiness accepted corruption at byte %d" % offset)
+		programs.append(0)
+		if not _write_bytes(binary_path, programs) or script.missing_data_files_in(br_dir) != missing_programs:
+			failures.append("program readiness accepted trailing payload bytes")
 		DirAccess.remove_absolute(binary_path)
 		if script.missing_data_files_in(br_dir) != [br_dir.path_join("programs.json")]:
 			failures.append("missing all program formats must report the canonical path once")
@@ -328,7 +342,7 @@ func _test_mobile_bootstrap(failures: Array[String]) -> void:
 			failures.append("atomic write must not leave .part files behind")
 	bootstrap.queue_free()
 
-	var binary := PackedByteArray([0x4c, 0x57, 0x53, 0x00, 0xff])
+	var binary := _program_binary()
 	manifest.staging_version = "binary"
 	manifest.files[0] = {"logical": "game_data/programs.lwsbin", "staged": "game_data/programs.lwsbin.blob", "bytes": binary.size()}
 	_write_bytes(source_root.path_join("game_data/programs.lwsbin.blob"), binary)
@@ -620,6 +634,19 @@ func _test_mobile_bootstrap(failures: Array[String]) -> void:
 	_remove_tree(ProjectSettings.globalize_path(test_root))
 	if DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(test_root)):
 		failures.append("_remove_tree must delete hidden files like .staging_version")
+
+
+static func _program_binary() -> PackedByteArray:
+	# Pool at 60 (Map001.mps, Start, Map), event 9 at 90, map 1 at 126, records at 142 and 155.
+	return (
+		"4c575342494e30310100000000000000030000000100000001000000"
+		+ "3c000000000000005a000000000000007e000000000000008e00000000000000"
+		+ "0a0000004d61703030312e6d7073050000005374617274030000004d6170"
+		+ "090000008e000000000000000d0000000000000000000000000000000000000001000000"
+		+ "010000009b0000000000000005000000"
+		+ "00ffffffff0fd8040100000000"
+		+ "020a0c0000"
+	).hex_decode()
 
 
 static func _sha256_hex(bytes: PackedByteArray) -> String:
