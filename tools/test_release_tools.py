@@ -1124,13 +1124,14 @@ class AndroidApkPublicationTests(unittest.TestCase):
         self.keystore = self.root / "release.jks"
         self.keystore.write_bytes(b"ks")
 
-    def _package(self, *flags: str, failure: str = "") -> int:
+    def _package(self, *flags: str, failure: str = "", android_source_zip: Path | None = None) -> int:
         captured: list[list[str]] = []
         self.last_run_commands = captured
         from tools.release import android_packager
 
         self.steps = []
         self.output = io.StringIO()
+        self.build_version_checks: list[str] = []
         replace = os.replace
 
         def step(name):
@@ -1146,6 +1147,15 @@ class AndroidApkPublicationTests(unittest.TestCase):
             if Path(cmd[1]).name == "export_preset_template.py":
                 env_arg = kwargs.get("env")
                 self.preset_commands.append((list(cmd), dict(env_arg) if isinstance(env_arg, dict) else None))
+                if android_source_zip is not None:
+                    build_version = (self.root / "godot/android/.build_version").read_text(encoding="utf-8")
+                    set_args = [arg for arg in cmd if arg.startswith("gradle_build/android_source_template=")]
+                    self.assertEqual(len(set_args), 1)
+                    zip_text = set_args[0].split("=", 1)[1]
+                    md5_hex = hashlib.md5(Path(zip_text).read_bytes(), usedforsecurity=False).hexdigest()
+                    self.assertEqual(len(md5_hex), 32)
+                    self.assertEqual(build_version, f"{zip_text} [{md5_hex}]\n")
+                    self.build_version_checks.append(build_version)
             elif Path(cmd[1]).name == "pack_media.py":
                 step("repack")
             elif "--expect-file" in cmd:
@@ -1189,7 +1199,7 @@ class AndroidApkPublicationTests(unittest.TestCase):
                 resolve_godot_bin=mock.Mock(return_value="godot"),
                 resolve_dotnet_bin=mock.Mock(return_value="dotnet"),
                 find_gradle_java_home=mock.Mock(return_value=None),
-                resolve_android_source_zip=mock.Mock(return_value=None),
+                resolve_android_source_zip=mock.Mock(return_value=android_source_zip),
                 resolve_custom_template=mock.Mock(return_value=self.release_tpl),
                 temp_solution=mock.MagicMock(),
                 build_media_overlay=mock.Mock(),
@@ -1343,6 +1353,25 @@ class AndroidApkPublicationTests(unittest.TestCase):
         self.env_override = {"LWSMF_KS_PASS": "", "LWSMF_ANDROID_KS_PASS": "", "LWSMF_KS_PASS_FILE": ""}
         self.assertEqual(self._package("--force"), 2)
         self.assertIn("release keystore password is required", self.output.getvalue())
+
+    def test_android_build_version_uses_godot_md5_protocol(self) -> None:
+        from tools.release import android_packager
+
+        base_zip = self.root / "work/out/android_source.zip"
+        base_zip.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(base_zip, "w") as zf:
+            zf.writestr("base-marker.txt", b"base")
+
+        def fake_prepare(_base, _tpl, out_zip, _jdk):
+            Path(out_zip).parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(out_zip, "w") as zf:
+                zf.writestr("gradlew", b"#!/bin/sh\n")
+                zf.writestr("build/build.gradle", b"plugins {}\n")
+
+        with mock.patch.object(android_packager, "_prepare_gradle_android_source_zip", side_effect=fake_prepare):
+            self.assertEqual(self._package("--force", android_source_zip=base_zip), 0)
+
+        self.assertEqual(len(self.build_version_checks), 1)
 
 if __name__ == "__main__":
     unittest.main()
