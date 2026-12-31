@@ -344,6 +344,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_stage(args: argparse.Namespace) -> int:
+    from release.common import move_dir_with_retry
+
     safe_dest = ensure_safe_dest(args.dest, allow_temp=args.allow_temp)
     items = collect_plan(
         args.game_data,
@@ -426,13 +428,13 @@ def cmd_stage(args: argparse.Namespace) -> int:
             backup_tmp.rmdir()
             if backup_tmp.exists():
                 shutil.rmtree(backup_tmp, ignore_errors=True)
-            os.replace(safe_dest, backup_tmp)
+            move_dir_with_retry(safe_dest, backup_tmp)
         try:
-            os.replace(stage_tmp, safe_dest)
+            move_dir_with_retry(stage_tmp, safe_dest)
             swapped = True
         except BaseException:
             if backup_tmp is not None and backup_tmp.exists() and not safe_dest.exists():
-                os.replace(backup_tmp, safe_dest)
+                move_dir_with_retry(backup_tmp, safe_dest)
                 backup_tmp = None
             raise
         if backup_tmp is not None and backup_tmp.exists():

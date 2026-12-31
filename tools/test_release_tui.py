@@ -1642,6 +1642,18 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
         plain = "https://example.invalid/users/@me"
         self.assertEqual(release_tui._sanitize_text(plain), plain)
 
+    def test_default_android_keystore_password_is_excluded_from_generic_substring_redaction(self) -> None:
+        with mock.patch.dict(os.environ, {"LWSMF_KS_PASS": "android"}, clear=False):
+            secrets = release_tui._collect_env_secrets(
+                {"LWSMF_ANDROID_KS_PASS": "android"},
+                ("android", "custom-ks-secret-987"),
+            )
+        self.assertNotIn("android", secrets)
+        self.assertIn("custom-ks-secret-987", secrets)
+        text = "python tools/mobile/android_data.py stage --out dist/android"
+        self.assertEqual(release_tui._sanitize_text(text, secrets), text)
+        self.assertEqual(release_tui._sanitize_text("secret=custom-ks-secret-987", secrets), "secret=***")
+
     def test_secret_collection_redaction_and_non_shell_clear(self) -> None:
         env_tokens = {
             "LWSMF_RAYBURST_SECRET": "rb-ext-tok-999",

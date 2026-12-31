@@ -48,6 +48,18 @@ WINDOWS_APP_NAME = "妹相随～黑白世界的缤纷冒险～"
 APP_LABEL_DEFAULT = "妹相随"
 
 
+def move_dir_with_retry(src: Path, dst: Path, *, attempts: int = 8, delay: float = 0.25) -> None:
+    """Move/replace a directory, retrying transient Windows share locks (winerror 5/32)."""
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32) or attempt + 1 >= max(1, attempts):
+                raise
+            time.sleep(delay)
+
+
 def redact_sensitive_text(value: str) -> str:
     """Redact credentials that can appear in command lines or tool output."""
     redacted = _JVM_SECRET_RE.sub(r"\1***", value)

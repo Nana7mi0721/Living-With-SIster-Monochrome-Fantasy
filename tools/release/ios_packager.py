@@ -933,6 +933,10 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
                 font_path = resolve_font_path(repo_root, args.font)
                 if font_path is not None:
                     inj_cmd.extend(["--font", str(font_path)])
+                for icon_candidate in (publish_src / "icon_mobile.jpg", icon_out / "ios_icon_1024.png"):
+                    if icon_candidate.is_file():
+                        inj_cmd.extend(["--icon", str(icon_candidate)])
+                        break
                 if brotli:
                     inj_cmd.append("--brotli")
                 run_step(inj_cmd, cwd=repo_root, env=env)

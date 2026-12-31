@@ -24,6 +24,7 @@ from release.common import (  # noqa: E402
     check_godot_export_log_fatal,
     find_inno_setup,
     make_dotnet_env,
+    move_dir_with_retry,
     normalize_cli_path,
     normalize_ntfs_integrity,
     pak_contains_font,
@@ -496,11 +497,20 @@ def package_windows(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             run_step([sys.executable, str(repo_root / "tools/release_audit.py"), "--dist", str(stage_dir)], cwd=repo_root, env=env)
 
             print("== swapping package into dist ==", flush=True)
+            backup_dir: Path | None = None
             if out_dir.exists():
                 backup_dir = log_dir / f"dist-backup-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-                shutil.move(str(out_dir), str(backup_dir))
+                move_dir_with_retry(out_dir, backup_dir)
                 print(f"existing dist moved to: {backup_dir}", flush=True)
-            shutil.move(str(stage_dir), str(out_dir))
+            try:
+                move_dir_with_retry(stage_dir, out_dir)
+            except OSError:
+                if backup_dir is not None and backup_dir.exists() and not out_dir.exists():
+                    try:
+                        move_dir_with_retry(backup_dir, out_dir)
+                    except OSError as rollback_exc:
+                        print(f"ERROR: failed to restore previous dist from {backup_dir}: {rollback_exc}", file=sys.stderr, flush=True)
+                raise
             stage_active = False
 
             print("== creating zip archive & SHA256SUMS ==", flush=True)
@@ -513,7 +523,7 @@ def package_windows(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             normalize_ntfs_integrity(repo_root / "dist")
             print(f"RELEASE_PACKAGE_OK dist={out_dir} zip={zip_out}", flush=True)
             return 0
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
     finally:

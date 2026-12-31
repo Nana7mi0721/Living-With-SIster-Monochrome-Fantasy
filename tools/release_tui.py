@@ -1104,11 +1104,11 @@ def _collect_env_secrets(
     seen: set[str] = set()
     for key in _SENSITIVE_ENV_KEYS:
         for src in (extra_env.get(key, ""), os.environ.get(key, "")):
-            if src and src not in seen:
+            if src and src != "android" and src not in seen:
                 seen.add(src)
                 secrets.append(src)
     for src in extra_secrets:
-        if src and src not in seen:
+        if src and src != "android" and src not in seen:
             seen.add(src)
             secrets.append(src)
     return secrets

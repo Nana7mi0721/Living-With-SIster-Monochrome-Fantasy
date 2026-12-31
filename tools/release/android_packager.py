@@ -33,6 +33,7 @@ from release.common import (  # noqa: E402
     build_media_overlay,
     check_godot_export_log_fatal,
     make_dotnet_env,
+    move_dir_with_retry,
     normalize_cli_path,
     patch_export_preset,
     resolve_android_source_zip,
@@ -801,7 +802,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                     print("== backing up pre-existing godot/android before refreshing Gradle template ==", flush=True)
                     android_build_bak.parent.mkdir(parents=True, exist_ok=True)
                     shutil.rmtree(android_build_bak, ignore_errors=True)
-                    shutil.move(str(android_build_dir), str(android_build_bak))
+                    move_dir_with_retry(android_build_dir, android_build_bak)
                     android_build_created = False
                 else:
                     android_build_created = True
@@ -821,7 +822,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                         md5_h.update(_chunk)
                 md5_hex = md5_h.hexdigest()
                 write_text_atomic(android_build_stage / ".build_version", f"{to_godot_path(custom_android_src_zip)} [{md5_hex}]\n")
-                os.replace(android_build_stage, android_build_dir)
+                move_dir_with_retry(android_build_stage, android_build_dir)
 
             preset_cmd.extend(["--set-raw", "package/signed=false"])
             preset_env = dict(env)
@@ -933,14 +934,20 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             Path(f"{tmp_apk}.idsig").unlink(missing_ok=True)
         if mobile_data_staged:
             shutil.rmtree(stage_dir, ignore_errors=True)
+        for leftover in (repo_root / "godot").glob(".mobile_data.*"):
+            if leftover.is_dir():
+                shutil.rmtree(leftover, ignore_errors=True)
         shutil.rmtree(android_build_stage, ignore_errors=True)
         if android_build_bak.is_dir():
             stale_dir = android_build_dir.with_name(f".{android_build_dir.name}.stale.{tag}")
-            if android_build_dir.exists():
+            try:
+                if android_build_dir.exists():
+                    move_dir_with_retry(android_build_dir, stale_dir)
+                move_dir_with_retry(android_build_bak, android_build_dir)
+            except OSError as exc:
+                print(f"ERROR: failed to restore pre-existing godot/android from backup: {exc}", file=sys.stderr, flush=True)
+            finally:
                 shutil.rmtree(stale_dir, ignore_errors=True)
-                shutil.move(str(android_build_dir), str(stale_dir))
-            shutil.move(str(android_build_bak), str(android_build_dir))
-            shutil.rmtree(stale_dir, ignore_errors=True)
         elif android_build_created and android_build_dir.exists():
             shutil.rmtree(android_build_dir, ignore_errors=True)
         if icon_stage_created and icon_stage.exists():

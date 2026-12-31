@@ -1373,5 +1373,255 @@ class AndroidApkPublicationTests(unittest.TestCase):
 
         self.assertEqual(len(self.build_version_checks), 1)
 
+class PackagingBoundaryTests(unittest.TestCase):
+    def test_move_dir_with_retry_retries_transient_windows_locks(self) -> None:
+        from tools.release import common
+
+        src, dst = Path("src_dir"), Path("dst_dir")
+        errors = []
+        for code in (5, 32, 5):
+            err = PermissionError(code, "locked")
+            err.winerror = code
+            errors.append(err)
+        fake_os = mock.Mock(replace=mock.Mock(side_effect=[*errors, None]))
+        fake_os.name = "nt"
+        with (
+            mock.patch.object(common, "os", fake_os),
+            mock.patch("time.sleep") as sleep_mock,
+        ):
+            common.move_dir_with_retry(src, dst, attempts=8, delay=0.25)
+        self.assertEqual(fake_os.replace.call_count, 4)
+        self.assertEqual(sleep_mock.call_count, 3)
+
+    def test_move_dir_with_retry_exhausts_and_raises(self) -> None:
+        from tools.release import common
+
+        err = PermissionError(5, "locked")
+        err.winerror = 5
+        fake_os = mock.Mock(replace=mock.Mock(side_effect=err))
+        fake_os.name = "nt"
+        with (
+            mock.patch.object(common, "os", fake_os),
+            mock.patch("time.sleep") as sleep_mock,
+        ):
+            with self.assertRaises(PermissionError):
+                common.move_dir_with_retry(Path("src"), Path("dst"), attempts=8, delay=0.25)
+        self.assertEqual(fake_os.replace.call_count, 8)
+        self.assertEqual(sleep_mock.call_count, 7)
+
+    def test_move_dir_with_retry_does_not_retry_other_errors(self) -> None:
+        from tools.release import common
+
+        for winerror, host_os in ((13, "nt"), (5, "posix")):
+            err = PermissionError(winerror, "denied")
+            err.winerror = winerror
+            fake_os = mock.Mock(replace=mock.Mock(side_effect=err))
+            fake_os.name = host_os
+            with (
+                self.subTest(winerror=winerror, host_os=host_os),
+                mock.patch.object(common, "os", fake_os),
+                mock.patch("time.sleep") as sleep_mock,
+            ):
+                with self.assertRaises(PermissionError):
+                    common.move_dir_with_retry(Path("src"), Path("dst"))
+            fake_os.replace.assert_called_once()
+            sleep_mock.assert_not_called()
+
+    def test_win_packager_rolls_back_backup_dist_when_swap_fails(self) -> None:
+        from tools.release import win_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("godot", "game_data", "work/all"):
+                (root / rel).mkdir(parents=True)
+            (root / "work/all/media.pak").write_bytes(b"pak")
+            stub = root / "stub.exe"
+            stub.write_bytes(b"exe")
+            template = root / "windows.zip"
+            template.write_bytes(b"zip")
+            args = win_packager.parse_args(["--version", "1.2.3", "--template", str(template), "--media-pak", str(root / "work/all/media.pak")])
+            pkg_dir = root / "dist/LWSMF-1.2.3-windows-x64"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "marker.txt").write_text("previous", encoding="utf-8")
+
+            def run(cmd, **_kwargs):
+                if "--expect-file" in cmd:
+                    exe_out = Path(cmd[cmd.index("--expect-file") + 1])
+                    exe_out.parent.mkdir(parents=True, exist_ok=True)
+                    exe_out.write_bytes(b"new-exe")
+                    Path(cmd[cmd.index("--log") + 1]).write_text("", encoding="utf-8")
+
+            def flaky_move(src, dst):
+                src, dst = Path(src), Path(dst)
+                if src.name.startswith(".LWSMF-") and dst == pkg_dir:
+                    err = PermissionError(5, "locked")
+                    err.winerror = 5
+                    raise err
+                os.replace(src, dst)
+
+            with (
+                mock.patch.object(win_packager, "resolve_godot_bin", return_value=str(stub)),
+                mock.patch.object(win_packager, "resolve_dotnet_bin", return_value=str(stub)),
+                mock.patch.object(win_packager, "temp_solution"),
+                mock.patch.object(win_packager, "patch_export_preset"),
+                mock.patch.object(win_packager, "patch_project_godot_icon"),
+                mock.patch.object(win_packager, "build_media_overlay"),
+                mock.patch.object(win_packager, "resolve_font_path", return_value=None),
+                mock.patch.object(win_packager, "pak_contains_font", return_value=True),
+                mock.patch.object(win_packager, "check_godot_export_log_fatal"),
+                mock.patch.object(win_packager, "run_step", side_effect=run),
+                mock.patch.object(win_packager, "move_dir_with_retry", side_effect=flaky_move),
+                mock.patch("sys.stderr", new=io.StringIO()),
+            ):
+                self.assertEqual(win_packager.package_windows(args, root), 1)
+
+            self.assertEqual((pkg_dir / "marker.txt").read_text(encoding="utf-8"), "previous")
+            self.assertFalse(list((root / "work/out").glob("dist-backup-*")))
+            self.assertFalse(list((root / "dist").glob(".LWSMF-*.staging.*")))
+
+    def test_android_finally_restores_android_dir_and_cleans_mobile_data_temp_dirs(self) -> None:
+        from tools.release import android_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "godot").mkdir()
+            (root / "godot/export_presets.cfg").write_text("[preset.0]\n", encoding="utf-8")
+            preset_content = "[preset.0]\n"
+            (root / "godot/android/build").mkdir(parents=True)
+            (root / "godot/android/marker.txt").write_text("original-android", encoding="utf-8")
+            tpl = root / "work/out/templates/android/android_release.apk"
+            tpl.parent.mkdir(parents=True)
+            tpl.write_bytes(b"tpl")
+            base_src_zip = root / "android_source.zip"
+            with zipfile.ZipFile(base_src_zip, "w") as zf:
+                zf.writestr("gradlew", b"#!/bin/sh\n")
+            keystore = root / "release.jks"
+            keystore.write_bytes(b"ks")
+            leftover = root / "godot/.mobile_data.stale-test"
+            leftover.mkdir()
+            (leftover / "f.txt").write_text("stale", encoding="utf-8")
+
+            args = android_packager.parse_args(["--version", "1.2.3", "--force", "--allow-placeholder", "--keystore", str(keystore)])
+
+            def fake_prepare(_base, _tpl, out_zip, _jdk):
+                with zipfile.ZipFile(out_zip, "w") as zf:
+                    zf.writestr("build/build.gradle", b"plugins {}")
+
+            def run(cmd, **_kwargs):
+                if "--expect-file" in cmd:
+                    raise RuntimeError("simulated export failure")
+
+            restore_calls: list[tuple[Path, Path]] = []
+            real_move = android_packager.move_dir_with_retry
+
+            def tracking_move(src, dst):
+                src, dst = Path(src), Path(dst)
+                restore_calls.append((src, dst))
+                real_move(src, dst)
+
+            with (
+                mock.patch.object(android_packager, "resolve_godot_bin", return_value="godot"),
+                mock.patch.object(android_packager, "resolve_dotnet_bin", return_value="dotnet"),
+                mock.patch.object(android_packager, "resolve_android_source_zip", return_value=base_src_zip),
+                mock.patch.object(android_packager, "_prepare_gradle_android_source_zip", side_effect=fake_prepare),
+                mock.patch.object(android_packager, "find_gradle_java_home", return_value=None),
+                mock.patch.object(android_packager, "_build_android_importer_plugin"),
+                mock.patch.object(android_packager, "_enable_android_importer_in_project_godot"),
+                mock.patch.object(android_packager, "build_media_overlay"),
+                mock.patch.object(android_packager, "temp_solution"),
+                mock.patch.object(android_packager, "run_step", side_effect=run),
+                mock.patch.object(android_packager, "move_dir_with_retry", side_effect=tracking_move),
+                mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "custom-pass"}, clear=False),
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+            ):
+                rc = android_packager.package_android(args, root)
+
+            self.assertEqual(rc, 1)
+            self.assertEqual((root / "godot/android/marker.txt").read_text(encoding="utf-8"), "original-android")
+            self.assertFalse(leftover.exists())
+            self.assertEqual((root / "godot/export_presets.cfg").read_text(encoding="utf-8"), preset_content)
+            self.assertTrue(any(dst == root / "godot/android" for _, dst in restore_calls))
+
+    def test_ios_full_package_passes_local_icon_to_injector(self) -> None:
+        from tools.release import ios_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "godot/assets/boot").mkdir(parents=True)
+            (root / "godot/assets/boot/splash_static.png").write_bytes(b"png")
+            (root / "godot/platform/ios").mkdir(parents=True)
+            (root / "godot/platform/ios/LwsmfIosFilePicker.mm").write_text("// stub", encoding="utf-8")
+            publish = root / "work/all/_publish"
+            publish.mkdir(parents=True)
+            icon_file = publish / "icon_mobile.jpg"
+            icon_file.write_bytes(b"jpeg-icon")
+            gd = root / "game_data"
+            gd.mkdir()
+            stub = root / "stub"
+            stub.write_bytes(b"stub")
+            template = root / "ios.zip"
+            template.write_bytes(b"zip")
+
+            args = ios_packager.parse_args([
+                "--version", "1.2.3", "--template", str(template), "--godot", str(stub), "--dotnet", str(stub),
+                "--game-data", str(gd), "--work-all", str(root / "work/all"), "--allow-placeholder",
+            ])
+            inj_calls: list[list[str]] = []
+
+            def run(cmd, **_kwargs):
+                if "--expect-file" in cmd:
+                    staging = Path(cmd[cmd.index("--expect-file") + 1]).parent
+                    xcodeproj = staging / "Lwsmf.xcodeproj"
+                    xcodeproj.mkdir(parents=True)
+                    (xcodeproj / "project.pbxproj").write_text("OTHER_LDFLAGS = (", encoding="utf-8")
+                    return
+                if cmd[0] == "ditto" and "-c" in cmd:
+                    with zipfile.ZipFile(cmd[-1], "w") as zf:
+                        zf.writestr("Payload/Lwsmf.app/PrivacyInfo.xcprivacy", b"plist")
+                    return
+                if cmd and Path(cmd[0]).name == "xcodebuild" and "build" in cmd:
+                    derived = Path(cmd[cmd.index("-derivedDataPath") + 1])
+                    app_dir = derived / "Build/Products/Release-iphoneos/Lwsmf.app"
+                    app_dir.mkdir(parents=True, exist_ok=True)
+                    (app_dir / "Lwsmf").write_bytes(b"mach-o")
+                    (app_dir / "PrivacyInfo.xcprivacy").write_bytes(b"plist")
+                    return
+                if cmd and Path(cmd[0]).name == "ditto":
+                    return
+                if Path(cmd[1]).name == "ios_inject_data.py":
+                    inj_calls.append(list(cmd))
+                    with zipfile.ZipFile(cmd[cmd.index("--out") + 1], "w") as zf:
+                        zf.writestr("Payload/Lwsmf.app/PrivacyInfo.xcprivacy", b"plist")
+
+            def fake_run(cmd, **_kwargs):
+                stdout = "Schemes:\n  Lwsmf\n" if "-list" in cmd else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+            with (
+                mock.patch.object(ios_packager.platform, "system", return_value="Darwin"),
+                mock.patch.object(ios_packager, "temp_solution"),
+                mock.patch.object(ios_packager, "patch_export_preset"),
+                mock.patch.object(ios_packager, "patch_info_plists_and_privacy"),
+                mock.patch.object(ios_packager, "patch_pbxproj_ldflags", return_value=1),
+                mock.patch.object(ios_packager, "register_privacy_in_pbxproj"),
+                mock.patch.object(ios_packager, "verify_launch_splash"),
+                mock.patch.object(ios_packager, "verify_exported_picker_symbols"),
+                mock.patch.object(ios_packager, "verify_app_security"),
+                mock.patch.object(ios_packager.ios_inject_data, "validate_custom_engine_ipa", return_value=[]),
+                mock.patch.object(ios_packager, "_publish_ios_directory"),
+                mock.patch.object(ios_packager.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(ios_packager, "run_step", side_effect=run),
+                mock.patch.dict(os.environ, {"LWSMF_PUBLISH_DIR": str(publish)}),
+                mock.patch("sys.stdout", new=io.StringIO()),
+            ):
+                self.assertEqual(ios_packager.package_ios(args, root), 0)
+
+        self.assertEqual(len(inj_calls), 1)
+        inj_cmd = inj_calls[0]
+        self.assertIn("--icon", inj_cmd)
+        self.assertEqual(inj_cmd[inj_cmd.index("--icon") + 1], str(icon_file))
+
+
 if __name__ == "__main__":
     unittest.main()
