@@ -143,7 +143,8 @@ public sealed partial class GameSession
         _dataPath = dataPath;
         _savePath = savePath;
         _saveStore = new SaveSlotStore(vm, view, savePath);
-        SaveBatchTransaction.CleanupStaleArtifacts(savePath);
+        if (!SaveBatchTransaction.TryCleanupStaleArtifacts(savePath, out _, out string recoveryError))
+            _view.SetStatus("save recovery pending: " + recoveryError);
         _retailTransfer = new RetailSaveTransfer(vm, dataPath, _saveStore);
         _canStepParallelCallback = CanStepParallelInstanceImpl;
         _databaseCallback = _vm.Database;

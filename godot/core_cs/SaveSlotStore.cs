@@ -147,6 +147,8 @@ internal sealed class SaveSlotStore
 
         try
         {
+            RegularFileIo.EnsureDirectoryChain(oldDir);
+            RegularFileIo.EnsureDirectoryChain(newDir);
             var oldDirInfo = new DirectoryInfo(oldDir);
             if ((oldDirInfo.Attributes & FileAttributes.ReparsePoint) != 0 || oldDirInfo.LinkTarget != null)
                 return false;
@@ -176,6 +178,7 @@ internal sealed class SaveSlotStore
             else
             {
                 Directory.CreateDirectory(newDir);
+                RegularFileIo.EnsureDirectoryChain(newDir);
             }
 
             int copied = 0;
@@ -222,6 +225,9 @@ internal sealed class SaveSlotStore
         string tempPath = $"{destPath}.migrate.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
+            RegularFileIo.EnsureRegularFile(srcPath);
+            RegularFileIo.EnsureMutationPath(destPath);
+            RegularFileIo.EnsureMutationPath(tempPath);
             using (var input = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
@@ -437,38 +443,44 @@ internal sealed class SaveSlotStore
         if (slot <= 0) return false;
         string mainPath = SlotSavePath(slot);
         string bakPath = mainPath + ".bak";
-        using var lockScope = AtomicFileIo.AcquirePathLocks([mainPath, bakPath]);
-        bool hadMain = File.Exists(mainPath);
-        bool hadBak = File.Exists(bakPath);
-        if (!hadMain && !hadBak)
-        {
-            InvalidateSaveCache(mainPath);
-            InvalidateSaveCache(bakPath);
-            return false;
-        }
-
         string? mainTombstone = null;
         string? bakTombstone = null;
         try
         {
+            using var directoryLease = SaveBatchTransaction.AcquireForMutation(mainPath);
+            RegularFileIo.EnsureMutationPath(bakPath);
+            using var lockScope = AtomicFileIo.AcquirePathLocks([mainPath, bakPath]);
+            bool hadMain = File.Exists(mainPath);
+            bool hadBak = File.Exists(bakPath);
+            string dir = Path.GetDirectoryName(mainPath) ?? ".";
+            foreach (string ext in new[] { ".jpg", ".png", ".bmp" })
+                RegularFileIo.EnsureMutationPath(Path.Combine(dir, $"save{slot}{ext}"));
+            if (!hadMain && !hadBak)
+            {
+                InvalidateSaveCache(mainPath);
+                InvalidateSaveCache(bakPath);
+                return false;
+            }
+
             if (hadMain)
             {
                 mainTombstone = $"{mainPath}.del.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                RegularFileIo.EnsureMutationPath(mainTombstone);
                 File.Move(mainPath, mainTombstone, overwrite: true);
             }
             if (hadBak)
             {
                 bakTombstone = $"{bakPath}.del.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                RegularFileIo.EnsureMutationPath(bakTombstone);
                 File.Move(bakPath, bakTombstone, overwrite: true);
             }
             if (mainTombstone != null) AtomicFileIo.TryDelete(mainTombstone);
             if (bakTombstone != null) AtomicFileIo.TryDelete(bakTombstone);
 
-            string dir = Path.GetDirectoryName(mainPath) ?? ".";
             foreach (string ext in new[] { ".jpg", ".png", ".bmp" })
             {
                 string thumbPath = Path.Combine(dir, $"save{slot}{ext}");
-                if (File.Exists(thumbPath) && (File.GetAttributes(thumbPath) & FileAttributes.ReparsePoint) == 0)
+                if (File.Exists(thumbPath))
                     AtomicFileIo.TryDelete(thumbPath);
             }
 
@@ -497,14 +509,21 @@ internal sealed class SaveSlotStore
     /// </summary>
     public string ResolveSaveTarget(SaveTarget file)
     {
-        string dir = Path.GetDirectoryName(_savePath) ?? ".";
+        string dir = Path.GetFullPath(Path.GetDirectoryName(_savePath) ?? ".");
         if (file.IsPath)
         {
-            string name = Path.GetFileName(file.Path.Replace('\\', '/')).Trim();
-            if (name.Length == 0 || name == "." || name == ".." || IsReservedWindowsDeviceBaseName(name))
+            string rawPath = file.Path.Trim();
+            string name = Path.GetFileName(rawPath.Replace('\\', '/')).Trim();
+            if (rawPath.Length == 0 || Path.IsPathRooted(rawPath) || rawPath.Contains(':')
+                || name.Length == 0 || name == "." || name == ".."
+                || name.Contains(':') || name.Contains('/') || name.Contains('\\')
+                || IsReservedWindowsDeviceBaseName(name))
                 name = "System.sav";
             string targetName = Path.ChangeExtension(name, ".json");
             string candidate = Path.Combine(dir, targetName);
+            string candidateParent = Path.GetDirectoryName(Path.GetFullPath(candidate)) ?? "";
+            if (!PathComparer.Equals(candidateParent, dir))
+                candidate = Path.Combine(dir, "System.json");
             if (!File.Exists(candidate) && Directory.Exists(dir))
             {
                 // Retail scripts mix "save/system.sav" (TitleMap) and "Save/System.sav" (CE131);
@@ -593,25 +612,26 @@ internal sealed class SaveSlotStore
     {
         int clamped = Math.Clamp(pct, 1, 120);
         string path = ResolveSaveTarget(new SaveTarget("save/system.sav"));
-        using var lockScope = AtomicFileIo.AcquirePathLocks([path, path + ".bak"]);
-        SaveReadResult read = SaveCodec.ReadWithSource(path);
-        if (read.Status is SaveReadStatus.IoError or SaveReadStatus.CorruptOrInvalid)
-        {
-            _view.SetStatus("system volume save skipped: " + read.Error);
-            return false;
-        }
-        SaveState state = read.State ?? BuildSystemState(frames);
-        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.VarBase + 357, Value = clamped });
-        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 100, Value = clamped });
-        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 101, Value = clamped });
-        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 102, Value = clamped });
-        if (!ValidateSaveState(state, out byte[] payload, out string error))
-        {
-            _view.SetStatus("system volume save failed: " + error);
-            return false;
-        }
         try
         {
+            using var directoryLease = SaveBatchTransaction.AcquireForMutation(path);
+            using var lockScope = AtomicFileIo.AcquirePathLocks([path, path + ".bak"]);
+            SaveReadResult read = SaveCodec.ReadWithSource(path);
+            if (read.Status is SaveReadStatus.IoError or SaveReadStatus.CorruptOrInvalid)
+            {
+                _view.SetStatus("system volume save skipped: " + read.Error);
+                return false;
+            }
+            SaveState state = read.State ?? BuildSystemState(frames);
+            WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.VarBase + 357, Value = clamped });
+            WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 100, Value = clamped });
+            WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 101, Value = clamped });
+            WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 102, Value = clamped });
+            if (!ValidateSaveState(state, out byte[] payload, out string error))
+            {
+                _view.SetStatus("system volume save failed: " + error);
+                return false;
+            }
             SaveCodec.WriteSerialized(path, payload);
             InvalidateSaveCache(path);
             return true;
@@ -668,6 +688,7 @@ internal sealed class SaveSlotStore
         string systemPath = ResolveSaveTarget(new SaveTarget("Save/System.sav"));
         try
         {
+            using var directoryLease = SaveBatchTransaction.AcquireForMutation(systemPath);
             using var lockScope = AtomicFileIo.AcquirePathLocks([systemPath, systemPath + ".bak"]);
             SaveReadResult read = SaveCodec.ReadWithSource(systemPath);
             if (read.State == null && read.Status != SaveReadStatus.NotFound)
@@ -743,6 +764,7 @@ internal sealed class SaveSlotStore
             {
                 // Lock both slot and .bak in canonical stripe order to match WriteSerialized/DeleteSlot
                 // and prevent AB-BA deadlocks during read-modify-write.
+                using var directoryLease = SaveBatchTransaction.AcquireForMutation(path);
                 using var lockScope = AtomicFileIo.AcquirePathLocks([path, path + ".bak"]);
                 SaveReadResult read = SaveCodec.ReadWithSource(path);
                 if (read.State == null && read.Status != SaveReadStatus.NotFound)

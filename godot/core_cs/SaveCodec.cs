@@ -666,6 +666,10 @@ public static class SaveCodec
     public const int MaxSaveBytes = 8 * 1024 * 1024;
     /// <summary>Live coroutine ceiling (EventVm.MaxInstances); the loader must not build more.</summary>
     public const int MaxInstances = 4096;
+    public const int MaxTotalSelfBanks = 8_192;
+    public const int MaxExpandedBankNumericSlots = 4_096_000;
+    public const int MaxExpandedBankStringSlots = 4_096_000;
+    public const int MaxBankStringChars = 32 * 1024 * 1024;
     private const int MaxPc = 10_000_000;
     private const int MaxDialogue = 1_000_000;
     /// <summary>The retail screen never has more live picture slots than this.</summary>
@@ -935,6 +939,7 @@ public static class SaveCodec
         if (state.MapEvents == null || state.Instances == null) return false;
         if (state.Pictures == null || state.Audio == null) return false;
         if (state.Instances.Count > MaxInstances || state.MapEvents.Count > MaxInstances) return false;
+        if (!ValidateBankStorageBudget(state)) return false;
         return true;
     }
 
@@ -997,12 +1002,98 @@ public static class SaveCodec
 
     private static bool ValidBanks(List<EventSelfVars> banks)
     {
+        if (banks.Count > MaxTotalSelfBanks) return false;
         var ids = new HashSet<int>();
         foreach (var bank in banks)
         {
             if (bank == null || !bank.IsValid() || !ids.Add(bank.Id)) return false;
         }
         return true;
+    }
+
+    private static bool ValidateBankStorageBudget(SaveState state)
+    {
+        long bankCount = 0;
+        long numericSlots = 0;
+        long stringSlots = 0;
+        long stringChars = 0;
+
+        bool AddBank(EventSelfVars? bank)
+        {
+            if (bank == null || !bank.IsValid()) return false;
+            bankCount++;
+            if (bankCount > MaxTotalSelfBanks) return false;
+            numericSlots += ExpandedNumericLength(bank);
+            stringSlots += ExpandedStringLength(bank);
+            stringChars += BankStringChars(bank);
+            return numericSlots <= MaxExpandedBankNumericSlots
+                && stringSlots <= MaxExpandedBankStringSlots
+                && stringChars <= MaxBankStringChars;
+        }
+
+        foreach (EventSelfVars bank in state.SelfVars)
+            if (!AddBank(bank)) return false;
+        foreach (EventSelfVars bank in state.CommonSelf)
+            if (!AddBank(bank)) return false;
+        foreach (SavedMapEvent mapEvent in state.MapEvents)
+        {
+            if (mapEvent == null || !AddBank(mapEvent.Self)) return false;
+        }
+        foreach (SavedInstance instance in state.Instances)
+        {
+            if (instance == null || !AddBank(instance.Self)) return false;
+        }
+        return true;
+    }
+
+    private static int ExpandedNumericLength(EventSelfVars bank)
+    {
+        int length = Math.Min(bank.Nums?.Length ?? 0, SelfVars.TotalSlots);
+        if (bank.Nums != null)
+        {
+            for (int i = 0; i < length; i++)
+                if (bank.Nums[i] != 0) return SelfVars.TotalSlots;
+        }
+        if (bank.NumMap != null)
+        {
+            foreach (KeyValuePair<int, int> pair in bank.NumMap)
+            {
+                if ((uint)pair.Key >= SelfVars.TotalSlots) continue;
+                if (pair.Value != 0) return SelfVars.TotalSlots;
+                length = Math.Max(length, pair.Key + 1);
+            }
+        }
+        return length;
+    }
+
+    private static int ExpandedStringLength(EventSelfVars bank)
+    {
+        int length = Math.Min(bank.Strings?.Length ?? 0, SelfVars.TotalSlots);
+        if (bank.Strings != null)
+        {
+            for (int i = 0; i < length; i++)
+                if (bank.Strings[i].Length > 0) return SelfVars.TotalSlots;
+        }
+        if (bank.StrMap != null)
+        {
+            foreach (KeyValuePair<int, string> pair in bank.StrMap)
+            {
+                if ((uint)pair.Key >= SelfVars.TotalSlots) continue;
+                if (pair.Value.Length > 0) return SelfVars.TotalSlots;
+                length = Math.Max(length, pair.Key + 1);
+            }
+        }
+        return length;
+    }
+
+    private static long BankStringChars(EventSelfVars bank)
+    {
+        long chars = 0;
+        if (bank.Strings != null)
+            foreach (string value in bank.Strings) chars += value.Length;
+        if (bank.StrMap != null)
+            foreach (string value in bank.StrMap.Values) chars += value.Length;
+        return chars;
     }
 
     private static bool ValidInstance(SavedInstance inst)
@@ -1043,7 +1134,10 @@ public static class SaveCodec
         {
             throw new IOException($"save JSON size out of bounds ({payload.Length} bytes, max {MaxSaveBytes})");
         }
+        path = RegularFileIo.EnsureMutationPath(path);
         string bakPath = path + ".bak";
+        RegularFileIo.EnsureMutationPath(bakPath);
+        using var directoryLease = SaveBatchTransaction.AcquireForMutation(path);
         using var lockScope = AtomicFileIo.AcquirePathLocks([path, bakPath]);
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);

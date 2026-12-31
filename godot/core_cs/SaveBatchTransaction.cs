@@ -4,8 +4,10 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text;
 using System.Threading;
 
 namespace Lwsmf.Core;
@@ -58,10 +60,44 @@ internal sealed class SaveBatchTransaction
     private const int JournalVersion = 1;
     private const int MaxJournalBytes = 1024 * 1024;
     private const int MaxEntries = 1024;
+    private const string DirectoryLeaseSuffix = ".savebatch.lock";
     private static readonly TimeSpan StaleArtifactMinAge = TimeSpan.FromMinutes(5);
     private static readonly int[] RetryDelaysMs = [15, 45, 75];
+    private static readonly int[] DirectoryLeaseRetryDelaysMs = [15, 45, 75, 125, 250, 500, 1000];
+    [ThreadStatic] private static HashSet<string>? ActiveDirectoryLeases;
     private readonly List<PendingWrite> _entries = [];
     private readonly Dictionary<string, int> _indexByPath = new(AtomicFileIo.PathComparer);
+
+    internal static string DirectoryLeasePath(string directory)
+    {
+        string normalized = AtomicFileIo.NormalizePathKey(directory);
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+            normalized = normalized.ToUpperInvariant();
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return Path.Combine(Path.GetTempPath(), ".lwsmf-savebatch", Convert.ToHexString(digest) + DirectoryLeaseSuffix);
+    }
+
+    internal static IDisposable AcquireForMutation(string path)
+    {
+        string fullPath = RegularFileIo.EnsureMutationPath(path);
+        string directory = Path.GetDirectoryName(fullPath)!;
+        if (IsDirectoryLeased(directory)) return NoopLease.Instance;
+
+        DirectoryLeaseScope lease = AcquireDirectoryLeases([directory]);
+        try
+        {
+            if (Directory.Exists(directory) && !RecoverPendingTransactionsCore(directory))
+                throw new IOException("Save recovery pending in save directory.");
+            if (Directory.Exists(directory) && JournalFiles(directory).Any())
+                throw new IOException("Save recovery pending in save directory.");
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>Stage a save slot or system JSON write along with its valid-slot <c>.bak</c> rotation.</summary>
     public void StageSave(string path, SaveState state)
@@ -104,13 +140,14 @@ internal sealed class SaveBatchTransaction
     {
         if (_entries.Count == 0) return;
 
-        // Recovery can need different stripes. Finish it before acquiring the new batch's sorted lock set.
+        // The directory lease serializes recovery and the complete transaction across processes.
         string[] directories = _entries.Select(e => Path.GetDirectoryName(e.TargetPath)!)
             .Distinct(AtomicFileIo.PathComparer).ToArray();
+        using var directoryLeases = AcquireDirectoryLeases(directories);
         foreach (string dir in directories)
         {
             RejectLinkedDirectories(dir);
-            if (Directory.Exists(dir) && !RecoverPendingTransactions(dir, invalidateCache))
+            if (Directory.Exists(dir) && !RecoverPendingTransactionsCore(dir, invalidateCache))
                 throw new IOException("Cannot start a save batch while recovery is incomplete.");
         }
 
@@ -380,8 +417,109 @@ internal sealed class SaveBatchTransaction
         return Directory.Exists(full) ? Path.TrimEndingDirectorySeparator(full) : Path.GetDirectoryName(full);
     }
 
+    private static bool IsDirectoryLeased(string directory)
+    {
+        string full = AtomicFileIo.NormalizePathKey(directory);
+        return ActiveDirectoryLeases?.Contains(full) == true;
+    }
+
+    private static DirectoryLeaseScope AcquireDirectoryLeases(IEnumerable<string> directories)
+    {
+        string[] ordered = directories
+            .Select(AtomicFileIo.NormalizePathKey)
+            .Distinct(AtomicFileIo.PathComparer)
+            .OrderBy(path => path, AtomicFileIo.PathComparer)
+            .ToArray();
+        var opened = new List<(string Directory, FileStream Stream)>();
+        try
+        {
+            foreach (string directory in ordered)
+            {
+                if (IsDirectoryLeased(directory)) continue;
+                RejectLinkedDirectories(directory);
+                string lockPath = DirectoryLeasePath(directory);
+                string lockDirectory = Path.GetDirectoryName(lockPath)!;
+                RejectReparsePointIfPresent(lockDirectory);
+                Directory.CreateDirectory(lockDirectory);
+                RejectReparsePointIfPresent(lockDirectory);
+                RejectReparsePointIfPresent(lockPath);
+
+                FileStream? stream = null;
+                for (int attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                            FileShare.None, bufferSize: 1, FileOptions.WriteThrough);
+                        break;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                               && attempt < DirectoryLeaseRetryDelaysMs.Length)
+                    {
+                        Thread.Sleep(DirectoryLeaseRetryDelaysMs[attempt]);
+                    }
+                }
+                opened.Add((directory, stream!));
+            }
+
+            if (opened.Count > 0)
+            {
+                ActiveDirectoryLeases ??= new HashSet<string>(AtomicFileIo.PathComparer);
+                foreach ((string directory, _) in opened) ActiveDirectoryLeases.Add(directory);
+            }
+            return new DirectoryLeaseScope(opened);
+        }
+        catch
+        {
+            for (int i = opened.Count - 1; i >= 0; i--) opened[i].Stream.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class DirectoryLeaseScope : IDisposable
+    {
+        private readonly List<(string Directory, FileStream Stream)> _leases;
+        private bool _disposed;
+
+        public DirectoryLeaseScope(List<(string Directory, FileStream Stream)> leases) => _leases = leases;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            for (int i = _leases.Count - 1; i >= 0; i--)
+            {
+                _leases[i].Stream.Dispose();
+                ActiveDirectoryLeases?.Remove(_leases[i].Directory);
+            }
+            if (ActiveDirectoryLeases is { Count: 0 }) ActiveDirectoryLeases = null;
+        }
+    }
+
+    private sealed class NoopLease : IDisposable
+    {
+        internal static readonly NoopLease Instance = new();
+        public void Dispose() { }
+    }
+
     /// <summary>Returns false if a dead owner's journal could not be safely resolved.</summary>
     internal static bool RecoverPendingTransactions(string directoryOrFile, Action<string>? invalidateCache = null)
+    {
+        try
+        {
+            string? dir = SaveDirectory(directoryOrFile);
+            if (dir == null || !Directory.Exists(dir)) return true;
+            if (IsDirectoryLeased(dir)) return RecoverPendingTransactionsCore(dir, invalidateCache);
+            using var directoryLeases = AcquireDirectoryLeases([dir]);
+            return RecoverPendingTransactionsCore(dir, invalidateCache);
+        }
+        catch (Exception ex) when (IsRecoveryError(ex))
+        {
+            return false;
+        }
+    }
+
+    private static bool RecoverPendingTransactionsCore(string directoryOrFile, Action<string>? invalidateCache = null)
     {
         bool complete = true;
         try
@@ -440,6 +578,7 @@ internal sealed class SaveBatchTransaction
         string[] logs = journal.LogPaths();
         if (!logs.Contains(path, AtomicFileIo.PathComparer))
             throw new IOException("Journal outside its transaction directories.");
+        using var directoryLeases = AcquireDirectoryLeases(logs.Select(path => Path.GetDirectoryName(path)!).Distinct(AtomicFileIo.PathComparer));
         using var locks = AtomicFileIo.AcquirePathLocks(targets.Concat(logs.Select(p => Path.GetDirectoryName(p)!)));
         if (!FilePresent(path)) return;
         foreach (string log in logs)
@@ -521,9 +660,45 @@ internal sealed class SaveBatchTransaction
     /// </summary>
     public static int CleanupStaleArtifacts(string directoryOrFile)
     {
-        if (!RecoverPendingTransactions(directoryOrFile)) return 0;
-        string? dir = SaveDirectory(directoryOrFile);
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return 0;
+        return TryCleanupStaleArtifacts(directoryOrFile, out int removed, out _) ? removed : 0;
+    }
+
+    internal static bool TryCleanupStaleArtifacts(string directoryOrFile, out int removed, out string error)
+    {
+        removed = 0;
+        error = "";
+        try
+        {
+            string? dir = SaveDirectory(directoryOrFile);
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return true;
+            IDisposable directoryLeases = IsDirectoryLeased(dir)
+                ? NoopLease.Instance
+                : AcquireDirectoryLeases([dir]);
+            using (directoryLeases)
+            {
+                if (!RecoverPendingTransactionsCore(dir))
+                {
+                    error = "unresolved save transaction";
+                    return false;
+                }
+                if (JournalFiles(dir).Any())
+                {
+                    error = "save transaction is still pending";
+                    return false;
+                }
+                removed = CleanupStaleArtifactsCore(dir);
+            }
+            return true;
+        }
+        catch (Exception ex) when (IsRecoveryError(ex))
+        {
+            error = "save recovery is unavailable";
+            return false;
+        }
+    }
+
+    private static int CleanupStaleArtifactsCore(string dir)
+    {
         DateTime nowUtc = DateTime.UtcNow;
         int removed = 0;
         try
@@ -701,14 +876,13 @@ internal sealed class SaveBatchTransaction
         string? dir = Path.GetDirectoryName(Path.GetFullPath(anchorPath));
         if (string.IsNullOrEmpty(dir) || !AtomicFileIo.PathComparer.Equals(Path.GetDirectoryName(full), dir))
             throw new IOException("Refusing save path outside target save directory.");
-        RejectReparsePointIfPresent(dir);
+        RegularFileIo.EnsureDirectoryChain(dir);
         return RejectReparsePointIfPresent(full).HasValue;
     }
 
     private static void RejectLinkedDirectories(string dir)
     {
-        for (string? current = dir; current != null; current = Path.GetDirectoryName(current))
-            RejectReparsePointIfPresent(current);
+        RegularFileIo.EnsureDirectoryChain(dir);
     }
 
     // File.Exists also returns false for inaccessible paths. Only absence permits a rollback decision.

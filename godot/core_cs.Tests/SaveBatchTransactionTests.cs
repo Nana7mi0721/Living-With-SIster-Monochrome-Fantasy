@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Lwsmf.Core;
 using Xunit;
 using Entry = Lwsmf.Core.SaveBatchTransaction.StagedEntry;
@@ -539,5 +541,78 @@ public sealed class SaveBatchTransactionTests : IDisposable
         Assert.Equal(untouched, File.ReadAllBytes(original));
         Assert.NotNull(new FileInfo(link).LinkTarget);
         AssertOnlyFiles(entry.TargetPath, entry.StagePath, entry.BackupPath, log, journal.Marker, original);
+    }
+
+    [Fact]
+    public void UnresolvedStartupRecoveryBlocksWritesUntilTheLockedTargetIsReleased()
+    {
+        string path = Target("save_01.json");
+        SaveState original = new() { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 7 };
+        File.WriteAllText(path, SaveCodec.ToJson(original));
+        Journal journal = NewJournal();
+        Entry entry = Add(journal, "save_01.json", SaveCodec.ToJson(original), applied: false);
+        Persist(journal, committed: true);
+
+        using (var targetLock = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(SaveBatchTransaction.TryCleanupStaleArtifacts(_dir, out _, out string startupError));
+            Assert.Contains("transaction", startupError, StringComparison.OrdinalIgnoreCase);
+            Assert.Throws<IOException>(() => SaveCodec.Write(path, new SaveState { PlayFrames = 8 }));
+        }
+
+        Assert.True(SaveBatchTransaction.TryCleanupStaleArtifacts(_dir, out _, out string retryError), retryError);
+        SaveCodec.Write(path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 8 });
+        Assert.Equal(8, SaveCodec.Read(path)!.PlayFrames);
+        Assert.False(File.Exists(entry.StagePath));
+    }
+
+    [Fact]
+    public async Task DirectoryLeaseSerializesConcurrentCommitsAndRejectsExternalContention()
+    {
+        string path = Target("save_01.json");
+        string leasePath = SaveBatchTransaction.DirectoryLeasePath(_dir);
+        Directory.CreateDirectory(Path.GetDirectoryName(leasePath)!);
+        using (var externalLease = new FileStream(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            var blocked = new SaveBatchTransaction();
+            blocked.StageBytes(path, [1]);
+            Task blockedCommit = Task.Run(() => blocked.Commit());
+            Thread.Sleep(250);
+            Assert.False(blockedCommit.IsCompleted);
+            externalLease.Dispose();
+            await blockedCommit.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        var first = new SaveBatchTransaction();
+        var second = new SaveBatchTransaction();
+        first.StageBytes(path, [2]);
+        second.StageBytes(path, [3]);
+        using var firstEntered = new ManualResetEventSlim();
+        using var releaseFirst = new ManualResetEventSlim();
+        using var secondEntered = new ManualResetEventSlim();
+        int active = 0;
+        int maxActive = 0;
+        void TrackEntry(ManualResetEventSlim entered, bool hold)
+        {
+            entered.Set();
+            int current = Interlocked.Increment(ref active);
+            int observed;
+            do
+            {
+                observed = Volatile.Read(ref maxActive);
+                if (current <= observed) break;
+            } while (Interlocked.CompareExchange(ref maxActive, current, observed) != observed);
+            if (hold) releaseFirst.Wait(TimeSpan.FromSeconds(10));
+            Interlocked.Decrement(ref active);
+        }
+
+        Task firstCommit = Task.Run(() => first.Commit(onBeforeCommit: _ => TrackEntry(firstEntered, hold: true)));
+        Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(10)));
+        Task secondCommit = Task.Run(() => second.Commit(onBeforeCommit: _ => TrackEntry(secondEntered, hold: false)));
+        await Task.Delay(250);
+        Assert.False(secondEntered.IsSet);
+        releaseFirst.Set();
+        await Task.WhenAll(firstCommit, secondCommit).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, maxActive);
     }
 }

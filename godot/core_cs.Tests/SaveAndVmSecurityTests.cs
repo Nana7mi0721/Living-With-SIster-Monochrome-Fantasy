@@ -3045,4 +3045,170 @@ public sealed class SaveAndVmSecurityTests
         Assert.False(R24WsvSaveAdapter.ParseB1(dupBundle, out _, out string dupErr));
         Assert.Contains("duplicate", dupErr, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void SaveSlotStore_DeleteSlot_BlocksOnUnresolvedRecoveryAndRetriesAfterUnlock()
+    {
+        string tmp = CreateTempDir("delete_recovery_gate");
+        try
+        {
+            string path = Path.Combine(tmp, "save_01.json");
+            SaveState original = new() { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 11 };
+            File.WriteAllText(path, SaveCodec.ToJson(original));
+            long created = DateTimeOffset.UtcNow.AddMinutes(-15).ToUnixTimeMilliseconds();
+            string transactionId = Guid.NewGuid().ToString("N");
+            string suffix = $"999999.{created}.{transactionId}";
+            string stage = $"{path}.stage.{suffix}";
+            string backup = $"{path}.txbak.{suffix}";
+            var entry = new SaveBatchTransaction.StagedEntry
+            {
+                TargetPath = path,
+                StagePath = stage,
+                BackupPath = backup,
+                HasBackup = true,
+            };
+            var journal = new SaveBatchTransaction.SaveBatchJournal
+            {
+                Version = 1,
+                Pid = 999999,
+                CreatedUnixMs = created,
+                TransactionId = transactionId,
+                Entries = [entry],
+            };
+            File.WriteAllText(backup, SaveCodec.ToJson(original));
+            File.WriteAllText(stage, SaveCodec.ToJson(new SaveState { PlayFrames = 12 }));
+            string log = Path.Combine(tmp, "savebatch.txlog." + suffix);
+            File.WriteAllBytes(log, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(journal, LwsmfJsonContext.Default.SaveBatchJournal));
+            File.WriteAllText(journal.Marker, "1");
+
+            var view = new TestGameView();
+            var store = new SaveSlotStore(new TestVmSession(), view, path);
+            using (var targetLock = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.False(store.DeleteSlot(1));
+                Assert.Contains("recovery", view.LastStatus, StringComparison.OrdinalIgnoreCase);
+            }
+
+            Assert.True(store.DeleteSlot(1));
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ResolveSaveTarget_RejectsDriveRelativeAndNestedExplicitLeaves()
+    {
+        string tmp = CreateTempDir("save_target_containment");
+        try
+        {
+            string savePath = Path.Combine(tmp, "save_01.json");
+            var store = new SaveSlotStore(new TestVmSession(), new TestGameView(), savePath);
+            string resolved = store.ResolveSaveTarget(new SaveTarget("save/C:progress.sav"));
+            Assert.Equal(Path.Combine(tmp, "System.json"), resolved);
+            Assert.Equal(Path.GetFullPath(tmp), Path.GetDirectoryName(Path.GetFullPath(resolved)));
+            Assert.Equal(Path.Combine(tmp, "System.json"), store.ResolveSaveTarget(new SaveTarget("C:\\progress.sav")));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveMutations_RejectLinkedParentsBakTargetsAndThumbnails()
+    {
+        string tmp = CreateTempDir("save_mutation_containment");
+        string outside = CreateTempDir("save_mutation_outside");
+        try
+        {
+            string linkedDir = Path.Combine(tmp, "linked");
+            try
+            {
+                Directory.CreateSymbolicLink(linkedDir, outside);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                return;
+            }
+
+            SaveState valid = new() { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 3 };
+            Assert.Throws<IOException>(() => SaveCodec.Write(Path.Combine(linkedDir, "save_01.json"), valid));
+            Assert.Empty(Directory.GetFiles(outside));
+
+            string path = Path.Combine(tmp, "save_01.json");
+            SaveCodec.Write(path, valid);
+            byte[] before = File.ReadAllBytes(path);
+            string outsideBak = Path.Combine(outside, "outside.bak");
+            File.WriteAllText(outsideBak, "outside");
+            File.Delete(path + ".bak");
+            File.CreateSymbolicLink(path + ".bak", outsideBak);
+            Assert.Throws<IOException>(() => SaveCodec.Write(path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 4 }));
+            Assert.Equal(before, File.ReadAllBytes(path));
+            Assert.Equal("outside", File.ReadAllText(outsideBak));
+
+            File.Delete(path + ".bak");
+            var view = new TestGameView();
+            var store = new SaveSlotStore(new TestVmSession(), view, path);
+            string thumb = Path.Combine(tmp, "save1.jpg");
+            File.CreateSymbolicLink(thumb, outsideBak);
+            Assert.False(store.DeleteSlot(1));
+            Assert.Contains("symbolic link", view.LastStatus, StringComparison.OrdinalIgnoreCase);
+            Assert.True(File.Exists(path));
+            Assert.Equal("outside", File.ReadAllText(outsideBak));
+            File.Delete(thumb);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+            Directory.Delete(outside, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveCodec_RejectsAggregateSelfBankCountBeforeCloneOrRestore()
+    {
+        var state = new SaveState();
+        for (int i = 0; i < 8_000; i++) state.SelfVars.Add(new EventSelfVars { Id = i });
+        for (int i = 0; i < 8_385; i++) state.CommonSelf.Add(new EventSelfVars { Id = i });
+        Assert.False(SaveCodec.Validate(state));
+        string json = SaveCodec.ToJson(state);
+        Assert.Null(SaveCodec.FromJson(json));
+        Assert.False(SaveCodec.TryToBytes(state, out byte[] bytes, out string error));
+        Assert.Empty(bytes);
+        Assert.Contains("validation", error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SaveCodec_RejectsExpandedStringBankBudgetBeforeRuntimeRestore()
+    {
+        int bankCount = SaveCodec.MaxExpandedBankStringSlots / SelfVars.TotalSlots + 1;
+        var state = new SaveState();
+        for (int i = 0; i < bankCount; i++)
+        {
+            state.SelfVars.Add(new EventSelfVars
+            {
+                Id = i,
+                StrMap = new Dictionary<int, string> { [SelfVars.TotalSlots - 1] = "" },
+            });
+        }
+        Assert.True(bankCount < SaveCodec.MaxTotalSelfBanks);
+        Assert.False(SaveCodec.Validate(state));
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(state)));
+
+        // Non-empty strings at index 0 still allocate a full 1000-slot CoW bank on restore.
+        var sparseNonEmpty = new SaveState();
+        for (int i = 0; i < bankCount; i++)
+        {
+            sparseNonEmpty.CommonSelf.Add(new EventSelfVars
+            {
+                Id = i,
+                StrMap = new Dictionary<int, string> { [0] = "x" },
+            });
+        }
+        Assert.False(SaveCodec.Validate(sparseNonEmpty));
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(sparseNonEmpty)));
+    }
 }
