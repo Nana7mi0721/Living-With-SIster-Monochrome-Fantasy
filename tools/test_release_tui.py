@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import zipfile
 from contextlib import ExitStack
@@ -450,6 +451,8 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
         table.add_row.side_effect = lambda label, status, detail: rows.append((label, str(status), str(detail)))
         with (
             mock.patch.object(release_tui, "HAS_RICH", True),
+            mock.patch.object(release_tui, "Console", return_value=mock.MagicMock()),
+            mock.patch.object(release_tui, "box", types.SimpleNamespace(ROUNDED=None, SIMPLE_HEAVY=None)),
             mock.patch.object(release_tui, "Table", return_value=table),
             mock.patch.object(release_tui, "Panel", return_value="panel"),
         ):

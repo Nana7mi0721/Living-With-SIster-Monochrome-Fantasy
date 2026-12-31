@@ -470,6 +470,22 @@ func run_suite() -> bool:
 	_expect(float(mixer._last_known_positions[AudioManager.CHANNEL_BGM]) < 0.1,
 		"restore clamps _last_known_positions within stream length")
 
+	# 22. restore() while paused queues deferred play with position_ms and seeks on resume.
+	mixer.reset()
+	mixer.pause_for_background(false)
+	var paused_restore_ok := mixer.restore([
+		{"channel": AudioManager.CHANNEL_BGM, "file": "Sound/short_seek.wav", "volume": 72, "loop": true, "loop_point": 0, "tempo": 100, "position_ms": 60},
+	])
+	_expect(paused_restore_ok, "restore while paused succeeds for valid deferred BGM")
+	var paused_snap := mixer.snapshot()
+	_expect(paused_snap.size() == 1 and int(paused_snap[0].get("position_ms", -1)) == 60,
+		"snapshot preserves deferred position_ms while paused")
+	mixer.resume_from_background()
+	_expect(mixer.current_file(AudioManager.CHANNEL_BGM) == "Sound/short_seek.wav",
+		"resume_from_background replays deferred restored BGM")
+	_expect(is_equal_approx(float(mixer._last_known_positions[AudioManager.CHANNEL_BGM]), 0.06),
+		"resume_from_background seeks deferred restored BGM to saved position")
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)

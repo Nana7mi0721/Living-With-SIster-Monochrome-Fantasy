@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -63,7 +64,10 @@ internal sealed class SaveBatchTransaction
     private const string DirectoryLeaseSuffix = ".savebatch.lock";
     private static readonly TimeSpan StaleArtifactMinAge = TimeSpan.FromMinutes(5);
     private static readonly int[] RetryDelaysMs = [15, 45, 75];
-    private static readonly int[] DirectoryLeaseRetryDelaysMs = [15, 45, 75, 125, 250, 500, 1000];
+    private static readonly TimeSpan DirectoryLeaseTimeout = TimeSpan.FromSeconds(10);
+    private const int ErrorSharingViolationHResult = unchecked((int)0x80070020);
+    private const int ErrorLockViolationHResult = unchecked((int)0x80070021);
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> ProcessDirectoryGates = new(AtomicFileIo.PathComparer);
     [ThreadStatic] private static HashSet<string>? ActiveDirectoryLeases;
     private readonly List<PendingWrite> _entries = [];
     private readonly Dictionary<string, int> _indexByPath = new(AtomicFileIo.PathComparer);
@@ -430,13 +434,18 @@ internal sealed class SaveBatchTransaction
             .Distinct(AtomicFileIo.PathComparer)
             .OrderBy(path => path, AtomicFileIo.PathComparer)
             .ToArray();
-        var opened = new List<(string Directory, FileStream Stream)>();
+        var opened = new List<(string Directory, FileStream Stream, SemaphoreSlim Gate)>();
+        var pendingGates = new List<SemaphoreSlim>();
         try
         {
             foreach (string directory in ordered)
             {
                 if (IsDirectoryLeased(directory)) continue;
                 RejectLinkedDirectories(directory);
+                SemaphoreSlim gate = ProcessDirectoryGates.GetOrAdd(directory, static _ => new SemaphoreSlim(1, 1));
+                gate.Wait();
+                pendingGates.Add(gate);
+
                 string lockPath = DirectoryLeasePath(directory);
                 string lockDirectory = Path.GetDirectoryName(lockPath)!;
                 RejectReparsePointIfPresent(lockDirectory);
@@ -445,7 +454,9 @@ internal sealed class SaveBatchTransaction
                 RejectReparsePointIfPresent(lockPath);
 
                 FileStream? stream = null;
-                for (int attempt = 0; ; attempt++)
+                Stopwatch? elapsed = null;
+                int delayMs = 10;
+                while (true)
                 {
                     try
                     {
@@ -453,35 +464,53 @@ internal sealed class SaveBatchTransaction
                             FileShare.None, bufferSize: 1, FileOptions.WriteThrough);
                         break;
                     }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-                                               && attempt < DirectoryLeaseRetryDelaysMs.Length)
+                    catch (Exception ex) when (IsLeaseContentionError(ex))
                     {
-                        Thread.Sleep(DirectoryLeaseRetryDelaysMs[attempt]);
+                        elapsed ??= Stopwatch.StartNew();
+                        if (elapsed.Elapsed >= DirectoryLeaseTimeout)
+                            throw;
+                        int jitterMs = Random.Shared.Next(0, delayMs + 1);
+                        Thread.Sleep(delayMs + jitterMs);
+                        delayMs = Math.Min(delayMs * 2, 100);
                     }
                 }
-                opened.Add((directory, stream!));
+                pendingGates.RemoveAt(pendingGates.Count - 1);
+                opened.Add((directory, stream!, gate));
             }
 
             if (opened.Count > 0)
             {
                 ActiveDirectoryLeases ??= new HashSet<string>(AtomicFileIo.PathComparer);
-                foreach ((string directory, _) in opened) ActiveDirectoryLeases.Add(directory);
+                foreach ((string directory, _, _) in opened) ActiveDirectoryLeases.Add(directory);
             }
             return new DirectoryLeaseScope(opened);
         }
         catch
         {
-            for (int i = opened.Count - 1; i >= 0; i--) opened[i].Stream.Dispose();
+            for (int i = pendingGates.Count - 1; i >= 0; i--) pendingGates[i].Release();
+            for (int i = opened.Count - 1; i >= 0; i--)
+            {
+                opened[i].Stream.Dispose();
+                ActiveDirectoryLeases?.Remove(opened[i].Directory);
+                opened[i].Gate.Release();
+            }
+            if (ActiveDirectoryLeases is { Count: 0 }) ActiveDirectoryLeases = null;
             throw;
         }
     }
 
+    private static bool IsLeaseContentionError(Exception ex) =>
+        ex is UnauthorizedAccessException
+        || (ex is IOException ioEx && (!OperatingSystem.IsWindows()
+            || ioEx.HResult == ErrorSharingViolationHResult
+            || ioEx.HResult == ErrorLockViolationHResult));
+
     private sealed class DirectoryLeaseScope : IDisposable
     {
-        private readonly List<(string Directory, FileStream Stream)> _leases;
+        private readonly List<(string Directory, FileStream Stream, SemaphoreSlim Gate)> _leases;
         private bool _disposed;
 
-        public DirectoryLeaseScope(List<(string Directory, FileStream Stream)> leases) => _leases = leases;
+        public DirectoryLeaseScope(List<(string Directory, FileStream Stream, SemaphoreSlim Gate)> leases) => _leases = leases;
 
         public void Dispose()
         {
@@ -489,8 +518,12 @@ internal sealed class SaveBatchTransaction
             _disposed = true;
             for (int i = _leases.Count - 1; i >= 0; i--)
             {
-                _leases[i].Stream.Dispose();
-                ActiveDirectoryLeases?.Remove(_leases[i].Directory);
+                try { _leases[i].Stream.Dispose(); }
+                finally
+                {
+                    ActiveDirectoryLeases?.Remove(_leases[i].Directory);
+                    _leases[i].Gate.Release();
+                }
             }
             if (ActiveDirectoryLeases is { Count: 0 }) ActiveDirectoryLeases = null;
         }

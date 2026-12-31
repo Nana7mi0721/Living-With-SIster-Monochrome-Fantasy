@@ -84,9 +84,10 @@ class ReleaseToolsTest(unittest.TestCase):
                 (root / "tools" / name).write_bytes(b"echo ok\n")
 
             def bash(script):
+                env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
                 return subprocess.run(
-                    [bash_bin, "-e", "-o", "pipefail", "-c", script],
-                    cwd=root, capture_output=True, timeout=15,
+                    [bash_bin, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                    cwd=root, env=env, capture_output=True, timeout=15,
                 )
 
             files = bash("find tools -name '*.sh' -print0").stdout.rstrip(b"\0").split(b"\0")

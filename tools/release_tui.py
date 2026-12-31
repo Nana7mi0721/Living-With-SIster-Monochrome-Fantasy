@@ -55,7 +55,11 @@ try:
     HAS_RICH = True
 except ImportError:  # pragma: no cover - graceful fallback without rich
     HAS_RICH = False
+    box = None  # type: ignore[assignment]
     Console = None  # type: ignore[assignment]
+    Panel = None  # type: ignore[assignment]
+    Rule = None  # type: ignore[assignment]
+    Table = None  # type: ignore[assignment]
 
 CONFIG_PATH = REPO_ROOT / "work/out/release_tui_config.json"
 LOG_DIR = REPO_ROOT / "work/out/release_tui_logs"

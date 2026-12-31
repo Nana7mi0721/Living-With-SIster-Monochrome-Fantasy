@@ -1480,7 +1480,9 @@ func _prefetch_texture(logical: String, lookahead: bool) -> void:
 		"AssetDB.prefetch"
 	)
 	if task_id >= 0:
+		_prefetch_mutex.lock()
 		job.task_id = task_id
+		_prefetch_mutex.unlock()
 		_prefetch_task_ids.append(task_id)
 	else:
 		_prefetch_mutex.lock()
@@ -1696,15 +1698,19 @@ func _take_pending_prefetch(key: String) -> Dictionary:
 		_prefetch_mutex.unlock()
 		return entry
 	var job: _Prefetch.TextureJob = _inflight_decode.get(key)
+	var job_started := false
+	var job_task_id := -1
 	if job != null:
 		_inflight_decode.erase(key)
 		job.claimed = true
+		job_started = job.started
+		job_task_id = job.task_id
 	_prefetch_mutex.unlock()
 	# Queued workers relinquish this key before decoding. Only an already running
 	# decoder owns the pixels needed by this synchronous draw.
-	if job != null and job.started:
-		WorkerThreadPool.wait_for_task_completion(job.task_id)
-		_prefetch_task_ids.erase(job.task_id)
+	if job != null and job_started and job_task_id >= 0:
+		WorkerThreadPool.wait_for_task_completion(job_task_id)
+		_prefetch_task_ids.erase(job_task_id)
 		return job.result
 	return _EMPTY_DICT
 
