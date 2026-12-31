@@ -830,6 +830,8 @@ func _ready() -> void:
 			failures.append("CE131 load screen must expose cself[0]=1 via GetCommonEventSelf/GetSaveSlotMode (got %d/%d)" % [ce131_mode, ce131_slot_mode])
 		if ce131_row < 0 or ce131_page < 0:
 			failures.append("CE131 cursor/page cself[10/11] must be non-negative (got row=%d page=%d)" % [ce131_row, ce131_page])
+		if title_root._import_save.thumbnail_page != ce131_page:
+			failures.append("opening the load screen must prefetch its current thumbnail page")
 		var bar_rect: Rect2 = title_root.overlays.save_page_bar_rect()
 		if bar_rect.size.x <= 0.0 or bar_rect.position.y < 300.0 or bar_rect.end.y > 402.0 or bar_rect.end.x >= 976.0:
 			failures.append("SavePageBar must sit between notice box (y<=300) and shifted preview (y>=402) clear of arrow 12005: %s" % str(bar_rect))
@@ -865,6 +867,9 @@ func _ready() -> void:
 		_click_save_pos.call(title_root.stage.picture_rect(12005).get_center())
 		if int(title_root.session.GetCommonEventSelf(131, 11)) != 1 or title_root.overlays.save_confirm_open():
 			failures.append("clicking right arrow 12005 must advance to page 1 without opening save confirm (page=%d)" % int(title_root.session.GetCommonEventSelf(131, 11)))
+		if title_root._import_save.thumbnail_page != 1 or not title_root._import_save._thumbnail_keys.has("tex:save/save5.jpg") \
+				or title_root._import_save._thumbnail_keys.has("tex:save/save1.jpg"):
+			failures.append("page turns must replace the previous thumbnail selection")
 		if not title_root.stage.is_picture_visible(12004) or not title_root.stage.is_picture_visible(12005):
 			failures.append("on save page 1, both 12004 and 12005 arrows must be visible")
 		_click_save_pos.call(title_root.stage.picture_rect(12004).get_center())
@@ -5894,6 +5899,8 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 	if root._idle_prefetch_queue != battle + expected or battle.size() > 8 or battle.front() != "cg/battle_bg1.png":
 		failures.append("battle entry must prioritize one bounded batch before the battle flag changes")
 	root._prefetch_map_scene_textures(1006)
+	if root.stage._node_pool.warming:
+		failures.append("leaving the bedroom must stop node prebuilding")
 	if not root._idle_prefetch_queue.is_empty():
 		failures.append("leaving the bedroom must discard unneeded status work")
 	probe.capacity = 4
@@ -5960,6 +5967,19 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 	root.free()
 
 
+class SlotMapProbe extends RefCounted:
+	var requested: Array[int] = []
+
+	func WarmMapTilesAsync(_path: String) -> void:
+		pass
+
+	func GetCachedSlotPrefetchAssets(slot: int) -> Dictionary:
+		return {} if slot == 1 else {"map_id": [0, 0, -1, 0, 1005, 3][slot]}
+
+	func WarmMapProgramAsync(map_id: int) -> void:
+		requested.append(map_id)
+
+
 class SavePreviewProbe extends AssetDB:
 	var cancellations := 0
 	var upload_budget := Vector2i.ZERO
@@ -5980,6 +6000,11 @@ func _test_mobile_title_save_prefetch(script: GDScript, failures: Array[String])
 	add_child(root)
 	root._prefs.platform_kind_override = "android"
 	var original: AssetDB = root.assets
+	var probe := SlotMapProbe.new()
+	for slot in range(1, 6):
+		root._import_save.prefetch_save_slot_assets(slot, original, probe, root.overlays)
+	if probe.requested != [1005, 3]:
+		failures.append("slot previews must forward only positive cached map IDs to the program warmer")
 	var base := ProjectSettings.globalize_path("user://title_prefetch")
 	DirAccess.make_dir_recursive_absolute(base.path_join("Picture"))
 	var image := Image.create(8, 8, false, Image.FORMAT_RGBA8)

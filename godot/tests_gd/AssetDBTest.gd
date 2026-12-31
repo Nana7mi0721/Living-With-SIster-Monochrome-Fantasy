@@ -318,6 +318,7 @@ func run_suite() -> bool:
 	harden_db.invalidate_path("Save/save1.jpg")
 	if harden_db.has_cached("Save/save1.jpg", "texture") or harden_db.used_bytes >= bytes_before_inv:
 		failures.append("invalidate_path must evict Save/save1.jpg texture and subtract used_bytes")
+	_test_save_thumbnail_prefetch(harden_dir, thumb_dir, failures)
 	# Texture and audio caches use disjoint prefixes so the same logical basename never collides.
 	var shared_tex := harden_db.texture("shared")
 	var shared_aud := harden_db.audio("shared")
@@ -925,6 +926,86 @@ func _test_shared_decode_limits(base: String, failures: Array[String]) -> void:
 	full.drain_prefetch_tasks()
 	if full.used_bytes != 4096 or full._pending_long_audio_bytes <= 0 or full._pending_prefetch_bytes() != 0:
 		failures.append("a full texture cache must not consume the long audio pending budget")
+
+
+func _test_save_thumbnail_prefetch(base: String, directory: String, failures: Array[String]) -> void:
+	const LOGICAL := "Save/save1.jpg"
+	var path := directory.path_join("save1.jpg")
+	var db := AssetDB.new(base)
+	db.set_save_dir(directory)
+	var image := Image.create(64, 32, false, Image.FORMAT_RGB8)
+	image.fill(Color.RED)
+	image.save_jpg(path)
+	if not db.has_texture_candidate("../save/Save1.jpg") or db.has_texture_candidate("Save/missing.jpg"):
+		failures.append("thumbnail candidate probe must use the live save directory")
+	db.prefetch_texture_async(LOGICAL)
+	db.drain_prefetch_tasks()
+	if not db.has_pending_prefetch(LOGICAL) or db.has_cached(LOGICAL) or db._pending_prefetch_bytes() <= 0:
+		failures.append("worker must stage decoded thumbnail pixels before any upload")
+	var stage := PictureStage.new(db)
+	add_child(stage)
+	var preview := stage.draw_picture(12502, 0, "../save/save1.jpg", "", [0, 1, 1, 1, 255, 855, 430, 25], 1, 0)
+	if not db.has_pending_prefetch(LOGICAL) or db.has_cached(LOGICAL) or preview.size != Vector2.ZERO:
+		failures.append("a hover before the frame budget must not force a thumbnail upload")
+	if db.commit_ready_prefetches_budgeted(2, 2000) != 1 or not db.has_cached(LOGICAL, "texture"):
+		failures.append("frame budget must promote the thumbnail into the shared cache")
+	var first := db.texture(LOGICAL)
+	if first == null or first != db.texture("../SAVE/save1.jpg") or db.misses != 0 or db.prefetch_hits != 1:
+		failures.append("a normalized save preview must reuse the uploaded texture without decoding again")
+	if preview.get_child(0).texture != first or stage.picture_rect(12502) != Rect2(847, 470, 16, 8):
+		failures.append("budgeted thumbnail arrival must refresh the visible hover card and its hit rect")
+	db.invalidate_path(LOGICAL)
+	if db.has_cached(LOGICAL) or db.used_bytes != 0 or preview.get_child(0).texture != null or stage.picture_rect(12502).has_area():
+		failures.append("invalidating a cached thumbnail must retire the visible texture and its geometry")
+	db.prefetch_texture_async(LOGICAL)
+	db.drain_prefetch_tasks()
+	db.invalidate_path("../save/SAVE1.jpg")
+	if db.has_pending_prefetches() or db._pending_prefetch_bytes() != 0 or db.commit_ready_prefetches(2) != 0:
+		failures.append("invalidating a pending thumbnail must release its byte charge and prevent upload")
+	var key := AssetDB._tex_cache_key(LOGICAL)
+	var retired := AssetDB._Prefetch.TextureJob.new()
+	db._inflight_decode[key] = retired
+	db.invalidate_path(LOGICAL)
+	if db.has_pending_prefetches():
+		failures.append("in-flight thumbnail must relinquish ownership immediately on invalidation")
+	image.fill(Color.BLUE)
+	image.save_jpg(path)
+	db.prefetch_texture_async(LOGICAL)
+	db._run_prefetch_decode(key, LOGICAL, LOGICAL.to_lower(), "thumbnail", path, null, 0, 0, retired, false)
+	db.drain_prefetch_tasks()
+	if db.commit_ready_prefetches_budgeted(2, 2000) != 1 or db.texture(LOGICAL) == first \
+			or preview.get_child(0).texture != db.texture(LOGICAL) or db.texture(LOGICAL).get_image().get_pixel(0, 0).b < 0.9:
+		failures.append("a retired worker cannot replace or cancel the new thumbnail")
+	db.set_thumbnail_writing(LOGICAL, true)
+	db.prefetch_texture_async(LOGICAL)
+	if db.has_cached(LOGICAL) or db.has_pending_prefetches() or db.has_texture_candidate(LOGICAL):
+		failures.append("during an atomic overwrite the previous file must stay unavailable")
+	db.set_thumbnail_writing(LOGICAL, false)
+	db.prefetch_texture_async(LOGICAL)
+	db.invalidate_path(LOGICAL)
+	db.drain_prefetch_tasks()
+	DirAccess.remove_absolute(path)
+	if db.has_ready_prefetches() or db.has_cached(LOGICAL) or db.has_texture_candidate(LOGICAL):
+		failures.append("an invalidated worker cannot resurrect a deleted save")
+	stage.free()
+
+	for slot in range(1, 6):
+		image.save_jpg(directory.path_join("save%d.jpg" % slot))
+	var flow := GameImportAndSaveFlowHelper.new()
+	var session := GameSessionController.new()
+	flow.sync_save_page_thumbnails(true, db, session)
+	db.drain_prefetch_tasks()
+	if db.pending_prefetch_count() != 4 or db.has_pending_prefetch("Save/save5.jpg"):
+		failures.append("page prefetch must stage only its four visible rows")
+	flow.sync_save_page_thumbnails(true, db, session)
+	var hits := db.prefetch_hits
+	flow.sync_save_page_thumbnails(true, db, session)
+	if db.pending_prefetch_count() < 2 or db.pending_prefetch_count() >= 4 or db.prefetch_hits != hits:
+		failures.append("multiple save UI updates in one frame must share a single two-upload budget")
+	flow.sync_save_page_thumbnails(false, db, session)
+	if db.has_pending_prefetches() or db._pending_prefetch_bytes() != 0:
+		failures.append("leaving the save screen must release unconsumed thumbnail decodes")
+	session.free()
 
 
 func _test_texture_job_ownership(base: String, failures: Array[String]) -> void:

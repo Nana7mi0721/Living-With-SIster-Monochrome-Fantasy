@@ -100,6 +100,9 @@ var thumb_tasks: Dictionary = {}
 var force_async_thumbnails := false
 var save_slot_prefetch_queue: Array[String] = []
 var _save_slot_texture_keys: Dictionary = {}
+var thumbnail_page := -1
+var _thumbnail_queue: Array[String] = []
+var _thumbnail_keys: Dictionary = {}
 var _preserving_save_load_prefetch := false
 var idle_prefetch_queue: Array[String] = []
 var pending_map_id := -1
@@ -121,6 +124,7 @@ func shutdown() -> void:
 		WorkerThreadPool.wait_for_task_completion(orphan_cleanup_task_id)
 		orphan_cleanup_task_id = -1
 	_clear_save_slot_prefetch()
+	_clear_thumbnail_page()
 	idle_prefetch_queue.clear()
 	clear_refs()
 
@@ -137,20 +141,19 @@ static func invalidate_slot_thumbnails(assets: AssetDB, slot: int) -> void:
 		return
 	for ext in [".jpg", ".png", ".bmp"]:
 		assets.invalidate_path("Save/save%d%s" % [slot, ext])
-		assets.invalidate_path("save/save%d%s" % [slot, ext])
 
 
 static func invalidate_thumbnail_file(assets: AssetDB, logical: String, file_name: String) -> void:
 	if assets == null:
 		return
-	if not logical.is_empty():
+	if not logical.is_empty() and AssetDB._norm_key(logical) != "save/" + file_name.to_lower():
 		assets.invalidate_path(logical)
 	if not file_name.is_empty():
-		assets.invalidate_path("Save/" + file_name)
-		assets.invalidate_path("save/" + file_name)
 		var slot: int = _Scripts.save_transfer_archive.thumbnail_slot_from_name(file_name)
 		if slot > 0:
 			invalidate_slot_thumbnails(assets, slot)
+		if slot <= 0 or file_name.to_lower() != "save%d.jpg" % slot:
+			assets.invalidate_path("Save/" + file_name)
 
 
 func bump_thumbnail_generation(task_key: String) -> int:
@@ -232,6 +235,7 @@ func handle_save_thumbnail_request(
 			wait_thumbnail_task(task_key)
 			var run_async := (not is_headless) or force_async_thumbnails
 			if run_async:
+				assets.set_thumbnail_writing(logical, true)
 				var task_id := WorkerThreadPool.add_task(
 					Callable(self, "run_thumbnail_write_worker").bind(
 						image, target, task_key, gen, logical, file_name, refresh_slot, true, host, assets, session, status_cb, save_ui_active
@@ -245,6 +249,7 @@ func handle_save_thumbnail_request(
 		3:
 			bump_thumbnail_generation(task_key)
 			wait_thumbnail_task(task_key)
+			assets.set_thumbnail_writing(logical, false)
 			if FileAccess.file_exists(target):
 				var delete_error := DirAccess.remove_absolute(target)
 				if delete_error != OK:
@@ -312,10 +317,13 @@ func on_thumbnail_write_completed(
 			wait_thumbnail_task(task_key)
 	if not is_thumbnail_generation_current(task_key, gen):
 		return
+	assets.set_thumbnail_writing(logical, false)
 	if not ok:
 		status_cb.call("save thumbnail failed: %s" % file_name)
 		return
 	invalidate_thumbnail_file(assets, logical, file_name)
+	if _thumbnail_keys.has(AssetDB._tex_cache_key(logical)):
+		_thumbnail_queue.push_front(logical)
 	if refresh_slot > 0 and session != null and save_ui_active:
 		session.RefreshSaveUiForSlot(refresh_slot)
 	status_cb.call("save thumbnail written: %s" % file_name)
@@ -386,13 +394,48 @@ func _dispatch_prefetches(assets: AssetDB, queue: Array[String]) -> void:
 		dispatched += 1
 
 
-func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: Control) -> void:
+func _clear_thumbnail_page() -> void:
+	thumbnail_page = -1
+	_thumbnail_keys.clear()
+	_thumbnail_queue.clear()
+
+
+func sync_save_page_thumbnails(active: bool, assets: AssetDB, session: GameSessionController) -> void:
+	var page := maxi(0, session.GetCommonEventSelf(131, 11)) if active else -1
+	if page != thumbnail_page:
+		if not _thumbnail_keys.is_empty():
+			assets.cancel_texture_prefetches(_thumbnail_keys)
+		_clear_thumbnail_page()
+		if not active:
+			return
+		thumbnail_page = page
+		var rows := int(session.GetCommonEventSelf(131, 27))
+		if rows <= 0:
+			rows = 4
+		var first := page * rows + 1
+		var limit: int = _Scripts.play_overlays.MAX_VISIBLE_SAVE_SLOTS
+		for slot in range(first, mini(first + rows, limit + 1)):
+			var path := "Save/save%d.jpg" % slot
+			_thumbnail_keys[AssetDB._tex_cache_key(path)] = true
+			_thumbnail_queue.append(path)
+	if _preserving_save_load_prefetch or not _save_slot_texture_keys.is_empty() or _thumbnail_keys.is_empty():
+		return
+	if assets.has_ready_prefetches():
+		_commit_frame_uploads(assets, _thumbnail_keys)
+	if not _thumbnail_queue.is_empty():
+		_dispatch_prefetches(assets, _thumbnail_queue)
+
+
+func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: Object, overlays: Control) -> void:
 	cancel_save_slot_prefetch(assets)
 	if assets == null or session == null:
 		return
 	var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
 	session.WarmMapTilesAsync(tiles_path)
 	var info: Dictionary = session.GetCachedSlotPrefetchAssets(slot)
+	var map_id := int(info.get("map_id", -1))
+	if map_id > 0:
+		session.WarmMapProgramAsync(map_id)
 	for path in info.get("pictures", []):
 		if not path.is_empty() and not assets.has_cached(path, "texture"):
 			save_slot_prefetch_queue.append(path)
@@ -428,6 +471,9 @@ func cancel_save_slot_prefetch(assets: AssetDB) -> void:
 
 
 func reset_save_slot_prefetch(assets: AssetDB) -> void:
+	if not _thumbnail_keys.is_empty():
+		assets.cancel_texture_prefetches(_thumbnail_keys)
+		_clear_thumbnail_page()
 	# RestorePictures and the first post-load frame share the preview decodes.
 	if _preserving_save_load_prefetch:
 		_clear_save_slot_prefetch()

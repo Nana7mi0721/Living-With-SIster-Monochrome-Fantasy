@@ -863,6 +863,7 @@ func run_suite() -> bool:
 	_test_packed_static_redraws(stage)
 	_test_deferred_band_sorting()
 	_test_mobile_scene_redraws(assets)
+	await _test_bedroom_picture_pool(assets)
 	_test_picture_dump_redaction()
 	_test_malformed_effect_arrays_guarded(stage)
 
@@ -875,6 +876,114 @@ func run_suite() -> bool:
 		return true
 	print("PICTURE_STATE_TEST_FAIL %d/%d" % [checks - failures, checks])
 	return false
+
+
+func _test_bedroom_picture_pool(assets: AssetDB) -> void:
+	var stage := PictureStage.new(assets)
+	add_child(stage)
+	var scene := SubViewport.new()
+	stage.add_child(scene)
+	stage.setup_scene_pictures(scene)
+	scene.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	var pool := stage._node_pool
+	stage.trim_for_stable_bedroom()
+	check(pool.warming and pool.raster.is_empty() and pool.text.is_empty(), "arming the bedroom pool allocates no nodes")
+	for step in range(1, 13):
+		await get_tree().process_frame
+		stage.tick()
+		stage.tick()
+		check(pool.raster.size() == step * 4 and pool.text.size() == step, "one bounded warm step per frame")
+		check(not stage.has_active_animations() and not stage.needs_continuous_visual_redraw()
+			and scene.render_target_update_mode == SubViewport.UPDATE_DISABLED, "warming leaves the scene asleep")
+	check(not pool.warming and stage.picture_count() == 0, "warm holders stay off both picture bands")
+	var ids := {}
+	for holder in pool.raster + pool.text:
+		ids[holder.get_instance_id()] = holder.get_child(0).get_instance_id()
+	var args := [0, 2, 1, 2, 153, 200, 110, -150, 450, 0, 0x02000000, 0, 0, 80, 120, 100, 50]
+	var flags := {"scale_mode": 3, "blend": 1}
+	var file := "SystemFile/WindowBase.png"
+	stage.set_defer_render(true)
+	for i in range(39, -1, -1):
+		var number := 280 + i
+		var node := stage.draw_picture(number, 0, file, "", args, 1, 0, [], flags)
+		check(ids.get(node.get_instance_id()) == node.get_child(0).get_instance_id(), "raster reuses both nodes")
+	for i in range(11, -1, -1):
+		var node := stage.draw_picture(6100 + i, 0, "", "label %d" % i, args, 1, 2, [], flags)
+		check(ids.get(node.get_instance_id()) == node.get_child(0).get_instance_id(), "text reuses both nodes")
+	stage.set_defer_render(false)
+	check(pool.raster.size() == 8 and pool.text.is_empty() and not pool.warming, "display consumes the warm reserve")
+	var overlay := stage.layer(PictureStage.LAYER_SCENE_PICTURE)
+	for i in 52:
+		var number := 280 + i if i < 40 else 6100 + i - 40
+		var node := stage.picture_node(number)
+		var band := stage.scene_pictures if i < 20 else overlay
+		check(band.get_child(i if i < 20 else i - 20) == node, "slot order across scene and overlay bands")
+		var expected: Vector2 = node.get_meta("base_size") * Vector2(1.5, 0.5)
+		check(node.size == expected and node.position == Vector2(200, 110) - expected * 0.5
+			and node.pivot_offset == expected * 0.5 and node.scale == Vector2(-1, 1)
+			and is_equal_approx(node.rotation, PI / 4), "pooled slot uses the requested pose")
+		check(node.modulate.is_equal_approx(Color(0.8, 1.2, 1, 0.6)) and node.get_child(0).use_parent_material
+			and node.material.blend_mode == CanvasItemMaterial.BLEND_MODE_ADD
+			and node.z_index == (3 if i >= 40 else 0), "tone, opacity, additive material and HUD depth")
+		if i < 40:
+			check(stage.picture_rect(number) == Rect2(node.position, node.size)
+				and node.get_child(0).size == expected and node.has_meta("pattern_atlas"), "split texture and hit geometry")
+	var erased := stage.picture_node(280)
+	stage.draw_picture(280, 2, "", "", [2])
+	stage.tick()
+	check(stage.picture_node(280) == erased and erased.get_parent() == stage.scene_pictures, "fade keeps its holder")
+	stage.tick()
+	check(stage.picture_node(280) == null and pool.raster.back() == erased, "fade completion returns the holder")
+	var plain := stage.draw_picture(1, 0, file, "", [0, 1, 1, 1, 255, 0, 0, 100, 0], 0, 0)
+	check(plain == erased and not plain.has_meta("pattern_atlas") and plain.material == null
+		and plain.get_child(0).texture == assets.texture(file) and plain.get_child(0).size == plain.size,
+		"plain raster replaces erased atlas without inheriting blend or split geometry")
+	plain.self_modulate = Color.BLUE
+	plain.set_meta("save_page_arrow", true)
+	stage.clear_pictures()
+	check(pool.raster.size() == 48 and pool.text.size() == 12, "clear returns every pooled slot")
+	for holder in pool.raster + pool.text:
+		check(holder.get_parent() == null and holder.visible and holder.material == null
+			and holder.modulate == Color.WHITE and holder.self_modulate == Color.WHITE and holder.z_index == 0
+			and holder.size == Vector2.ZERO and holder.position == Vector2.ZERO and holder.pivot_offset == Vector2.ZERO
+			and holder.rotation == 0 and holder.scale == Vector2.ONE, "clear resets detached holder state")
+		var child := holder.get_child(0)
+		if child is TextureRect:
+			check(child.texture == null and holder.get_meta_list() == [&"texture_rect"], "only the raster child binding survives")
+		else:
+			check(child.text.is_empty() and child.runs.is_empty() and holder.get_meta_list().is_empty(),
+				"text reset releases content and metadata")
+	var label := stage.draw_picture(8, 0, "", "label 0", [0, 1, 1, 1, 255, 0, 0, 100], 0, 2)
+	check(not label.get_child(0).runs.is_empty() and label.material == null, "reusing a label preserves cached layout runs")
+	stage.clear_pictures()
+	var hidden: Control = pool.raster.back()
+	assets.invalidate_path(file)
+	stage.restore_pictures([{"number": 27, "file": file, "text": "", "kind": 0, "anchor": 0,
+		"args": [0, 1, 1, 1, 0, 10, 20, 100]}])
+	check(stage.picture_node(27) == hidden and hidden.get_child_count() == 1 and hidden.get_child(0).texture == null
+		and stage.trimmed_texture_count() == 1, "deferred restore borrows one empty raster pair")
+	stage.draw_picture(27, 1, "", "", [0, 1, 1, 1, 255, 10, 20, 100])
+	check(hidden.get_child(0).texture == assets.texture(file) and stage.trimmed_texture_count() == 0,
+		"unhiding restores the pooled raster in place")
+	stage.clear_pictures()
+	for i in 65:
+		stage.draw_picture(300 + i, 0, file, "", [0, 1, 1, 1, 255, 0, 0, 100], 0, 0)
+	for i in 21:
+		stage.draw_picture(400 + i, 0, "", "text", [0, 1, 1, 1, 255, 0, 0, 100], 0, 2)
+	var overflow := [stage.picture_node(364).get_instance_id(), stage.picture_node(420).get_instance_id()]
+	stage.clear_pictures()
+	await get_tree().process_frame
+	check(pool.raster.size() == 64 and pool.text.size() == 20
+		and not is_instance_id_valid(overflow[0]) and not is_instance_id_valid(overflow[1]), "excess holders are freed")
+	stage.free()
+	for id in ids:
+		check(not is_instance_id_valid(id) and not is_instance_id_valid(ids[id]), "stage destruction frees both pooled nodes")
+	var detached := PictureStage.new(assets)
+	detached.trim_for_stable_bedroom()
+	detached.tick()
+	var detached_id: int = detached._node_pool.text.back().get_instance_id()
+	detached.free()
+	check(not is_instance_id_valid(detached_id), "predelete frees holders even if the stage never entered the tree")
 
 
 func _packed_batch(commands: Array) -> Dictionary:

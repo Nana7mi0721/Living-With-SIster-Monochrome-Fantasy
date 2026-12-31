@@ -247,6 +247,65 @@ public static partial class ProgramLoader
         return artifact != null;
     }
 
+    internal static long CacheGeneration
+    {
+        get { lock (CacheLock) return _cacheGeneration; }
+    }
+
+    public static bool WarmMapById(string jsonPath, int mapId) =>
+        WarmMapById(jsonPath, mapId, CacheGeneration);
+
+    internal static bool WarmMapById(string jsonPath, int mapId, long generation)
+    {
+        if (mapId <= 0 || generation != CacheGeneration) return false;
+        if (FindOverlayMap("", mapId) != null) return generation == CacheGeneration;
+        try
+        {
+            var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: true, expectedGeneration: generation);
+            if (artifact == null || generation != CacheGeneration) return false;
+            if (artifact.Binary is { } index)
+                return index.ReadMap("", mapId) != null && generation == CacheGeneration;
+
+            int position = artifact.Maps.FindIndex(map => map.Id == mapId);
+            if (position < 0) return false;
+            var entry = artifact.Maps[position];
+            if (!entry.EventsDeferred || entry.Hydrated != null) return true;
+
+            // Parse into a private list. Readers must see a complete definition and event list together.
+            var maps = new List<ParsedMap>(artifact.Maps);
+            using var stream = JsonArtifactIo.OpenReadStream(artifact.SourcePath);
+            var reader = new Utf8StreamJsonReader(stream);
+            try
+            {
+                HydrateSpecificMapsStreaming(ref reader, artifact.MapsOrdinal, [position], maps);
+            }
+            finally
+            {
+                reader.Dispose();
+            }
+            var target = maps[position];
+            if (target.EventsDeferred || target.Id != entry.Id || target.File != entry.File) return false;
+            BeforeArtifactPublish?.Invoke(artifact.SourcePath);
+            var info = new FileInfo(artifact.SourcePath);
+            if (!info.Exists || info.Length != artifact.Length || info.LastWriteTimeUtc != artifact.WriteTimeUtc)
+                return false;
+            lock (CacheLock)
+            {
+                if (generation != _cacheGeneration || Artifacts.GetValueOrDefault(artifact.SourcePath) != artifact)
+                    return false;
+                entry.Hydrated ??= target;
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException
+                                   or StreamDecompressException or JsonException or FormatException
+                                   or InvalidOperationException or OverflowException or NotSupportedException
+                                   or ArgumentException or KeyNotFoundException)
+        {
+            return false;
+        }
+    }
+
     private static void ReadMapIdsStreaming(ref Utf8StreamJsonReader reader, Dictionary<string, int> map)
     {
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
@@ -382,7 +441,7 @@ public static partial class ProgramLoader
         foreach (var entry in artifact.Maps)
         {
             if (MapMatches(entry.Id, entry.File, mapFile, mapId))
-                return entry;
+                return entry.Hydrated ?? entry;
         }
         return null;
     }

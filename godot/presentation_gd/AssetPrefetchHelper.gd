@@ -14,6 +14,82 @@ class TextureJob:
 	var result: Dictionary
 
 
+static func invalidate_thumbnails(db: AssetDB) -> void:
+	db._prefetch_mutex.lock()
+	var keys := db._inflight_decode.keys() + db._pending_images.keys() + db._cache.keys()
+	db._prefetch_mutex.unlock()
+	for key in keys:
+		if key.begins_with("tex:save/"):
+			db.invalidate_path(key.substr(4))
+	db._thumbnail_writes.clear()
+
+
+static func defer_save_preview(db: AssetDB, logical: String) -> bool:
+	var key := AssetDB._tex_cache_key(logical)
+	if not key.begins_with("tex:save/") or db._cache.has(key):
+		return false
+	if db._thumbnail_writes.has(key.substr(4)):
+		return true
+	db.prefetch_texture_async(logical)
+	db._prefetch_mutex.lock()
+	var pending := db._inflight_decode.has(key) or db._pending_images.has(key)
+	db._prefetch_mutex.unlock()
+	return pending
+
+
+static func resolve_thumbnail(save_dir: String, key: String, logical: String) -> String:
+	if save_dir.is_empty() or key.get_base_dir() != "save":
+		return ""
+	var file_name := key.get_file()
+	var raw_name := logical.replace("\\", "/").strip_edges().get_file()
+	var candidates: Array[String] = [
+		save_dir.path_join(file_name),
+		save_dir.path_join("Save").path_join(file_name),
+	]
+	if not raw_name.is_empty() and raw_name != "." and raw_name != ".." and raw_name != file_name:
+		candidates.append(save_dir.path_join(raw_name))
+		candidates.append(save_dir.path_join("Save").path_join(raw_name))
+	for candidate in candidates:
+		if FileAccess.file_exists(candidate):
+			return candidate
+	# Windows paths are already matched case-insensitively by FileAccess.file_exists.
+	if OS.get_name() != "Windows":
+		var matched := _find_save_dir_file_ci(save_dir, file_name)
+		if not matched.is_empty():
+			return matched
+	return ""
+
+
+static func _find_save_dir_file_ci(base_save_dir: String, lower_file_name: String) -> String:
+	if base_save_dir.is_empty() or lower_file_name.is_empty():
+		return ""
+	for dir_path in [base_save_dir, base_save_dir.path_join("Save")]:
+		var dir := DirAccess.open(dir_path)
+		if dir == null:
+			continue
+		dir.list_dir_begin()
+		var entry := dir.get_next()
+		while entry != "":
+			if not dir.current_is_dir() and entry.to_lower() == lower_file_name:
+				dir.list_dir_end()
+				return dir_path.path_join(entry)
+			entry = dir.get_next()
+		dir.list_dir_end()
+	return ""
+
+
+static func _decode_thumbnail(path: String) -> Image:
+	# A save can be replaced or deleted after the main thread resolves it.
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null or file.get_length() > MAX_LOOKAHEAD_BYTES:
+		return null
+	var data := file.get_buffer(file.get_length())
+	var dims := _header_size(data)
+	if dims.x <= 0 or dims.y <= 0 or dims.x * dims.y > MAX_LOOKAHEAD_BYTES / 4:
+		return null
+	return AssetDB.MediaSniffer.image_from_bytes(data, path.get_extension())
+
+
 static func decode_texture(source_kind: String, target_path: String, source_reader: Object, lookahead: bool) -> Image:
 	if lookahead and not _fits_lookahead(source_kind, target_path, source_reader):
 		return null
@@ -34,6 +110,8 @@ static func decode_texture(source_kind: String, target_path: String, source_read
 		"hd", "media":
 			if source_reader != null:
 				image = AssetDB._read_packed_image(source_reader, target_path)
+		"thumbnail":
+			image = _decode_thumbnail(target_path)
 		"file":
 			image = AssetDB._image_from_file(target_path)
 	return image

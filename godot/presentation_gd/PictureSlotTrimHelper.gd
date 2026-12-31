@@ -343,15 +343,6 @@ func setup_deferred_hidden_holder(holder: Control, number: int, resolved_file: S
 	holder.set_meta("split_columns", columns)
 	holder.set_meta("split_rows", rows)
 	holder.set_meta("resolved_file", resolved_file)
-	var rect := TextureRect.new()
-	rect.texture = null
-	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	rect.stretch_mode = TextureRect.STRETCH_SCALE
-	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	rect.use_parent_material = true
-	holder.add_child(rect)
-	rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	holder.set_meta("texture_rect", rect)
 	trimmed_slots[number] = resolved_file
 
 

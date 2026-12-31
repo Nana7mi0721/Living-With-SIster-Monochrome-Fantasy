@@ -3,6 +3,7 @@ extends RefCounted
 
 signal mod_asset_fallback(mod_name: String, logical_path: String, kind: String)
 signal large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vector2i)
+signal thumbnail_changed(key: String, texture: Texture2D)
 
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
@@ -239,6 +240,7 @@ static var _active_instances: Array[WeakRef] = []
 var root_dir: String
 ## Directory shared with the active save slots; dynamic Save/*.jpg thumbnails live here.
 var save_dir := ""
+var _thumbnail_writes: Dictionary = {}
 ## True when the retail install was missing and the committed stub tree took over.
 var using_fallback := false
 var memory_policy: MemoryPolicy
@@ -556,7 +558,22 @@ static func _image_byte_size(image: Image) -> int:
 
 
 func set_save_dir(path: String) -> void:
+	if path != save_dir and not save_dir.is_empty():
+		_Prefetch.invalidate_thumbnails(self)
 	save_dir = path
+
+
+func set_thumbnail_writing(logical: String, writing: bool) -> void:
+	var key := _norm_key(logical)
+	if writing:
+		_thumbnail_writes[key] = true
+		invalidate_path(logical)
+	else:
+		_thumbnail_writes.erase(key)
+
+
+func defer_save_preview(logical: String) -> bool:
+	return _Prefetch.defer_save_preview(self, logical)
 
 
 func set_mod_vfs(vfs: Object) -> void:
@@ -716,24 +733,6 @@ static func _dir_rank(logical: String) -> int:
 	return index if index >= 0 else DIR_PRIORITY.size()
 
 
-static func _find_save_dir_file_ci(base_save_dir: String, lower_file_name: String) -> String:
-	if base_save_dir.is_empty() or lower_file_name.is_empty():
-		return ""
-	for dir_path in [base_save_dir, base_save_dir.path_join("Save")]:
-		var dir := DirAccess.open(dir_path)
-		if dir == null:
-			continue
-		dir.list_dir_begin()
-		var entry := dir.get_next()
-		while entry != "":
-			if not dir.current_is_dir() and entry.to_lower() == lower_file_name:
-				dir.list_dir_end()
-				return dir_path.path_join(entry)
-			entry = dir.get_next()
-		dir.list_dir_end()
-	return ""
-
-
 ## Resolve a WOLF logical path to an absolute/media path, or "" when absent.
 func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false) -> String:
 	if logical.is_empty():
@@ -752,23 +751,9 @@ func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false
 	# Runtime screenshots are outside the immutable retail/pack index and must win over stale
 	# basename matches.
 	if allow_tex and key.begins_with("save/") and not save_dir.is_empty():
-		var file_name := key.get_file()
-		var raw_name := logical.replace("\\", "/").strip_edges().get_file()
-		var candidates: Array[String] = [
-			save_dir.path_join(file_name),
-			save_dir.path_join("Save").path_join(file_name),
-		]
-		if not raw_name.is_empty() and raw_name != "." and raw_name != ".." and raw_name != file_name:
-			candidates.append(save_dir.path_join(raw_name))
-			candidates.append(save_dir.path_join("Save").path_join(raw_name))
-		for candidate in candidates:
-			if FileAccess.file_exists(candidate):
-				return candidate
-		# Windows paths are already matched case-insensitively by FileAccess.file_exists.
-		if OS.get_name() != "Windows":
-			var matched := _find_save_dir_file_ci(save_dir, file_name)
-			if not matched.is_empty():
-				return matched
+		if _thumbnail_writes.has(key):
+			return ""
+		return _Prefetch.resolve_thumbnail(save_dir, key, logical)
 
 	if not skip_mod and mod_vfs != null and is_instance_valid(mod_vfs) and not key.begins_with("save/"):
 		if allow_tex and not _faulted_mod_assets.has("texture:" + key) and mod_vfs.has_method("ResolveTextureKey"):
@@ -1359,8 +1344,10 @@ func has_texture_candidate(logical: String) -> bool:
 	if logical.is_empty():
 		return false
 	var key := _norm_key(logical)
-	if key.is_empty() or key.begins_with("save/") or key.begins_with("<"):
+	if key.is_empty() or key.begins_with("<"):
 		return false
+	if key.begins_with("save/"):
+		return not save_dir.is_empty() and not resolve(logical, "texture").is_empty()
 	if _mod_has_texture(logical):
 		return true
 	return _has_non_mod_texture_candidate(key, logical)
@@ -1414,13 +1401,14 @@ func _prefetch_texture(logical: String, lookahead: bool) -> void:
 	if logical.is_empty() or budget_bytes <= 0 or is_preload_suspended():
 		return
 	var norm_log := _norm_key(logical)
-	if norm_log.is_empty() or norm_log.begins_with("save/") or norm_log.begins_with("<"):
+	if norm_log.is_empty() or norm_log.begins_with("<"):
 		return
 	var key := _tex_cache_key(logical)
 	if _cache.has(key) and _cache[key] is Texture2D:
 		return
 	var has_mod_tex := _mod_has_texture(logical)
-	if not has_mod_tex and not _has_non_mod_texture_candidate(norm_log, logical):
+	var thumbnail := norm_log.begins_with("save/")
+	if not thumbnail and not has_mod_tex and not _has_non_mod_texture_candidate(norm_log, logical):
 		return
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
@@ -1440,7 +1428,12 @@ func _prefetch_texture(logical: String, lookahead: bool) -> void:
 	var source_kind := ""
 	var target_path := ""
 	var source_reader: Object = null
-	if has_mod_tex and mod_vfs != null and is_instance_valid(mod_vfs) and (mod_vfs.has_method("TryReadImage") or mod_vfs.has_method("ReadImage")):
+	if thumbnail:
+		source_kind = "thumbnail"
+		target_path = resolve(logical, "texture") if not save_dir.is_empty() else ""
+		if target_path.is_empty():
+			return
+	elif has_mod_tex and mod_vfs != null and is_instance_valid(mod_vfs) and (mod_vfs.has_method("TryReadImage") or mod_vfs.has_method("ReadImage")):
 		source_kind = "mod"
 		target_path = logical
 		source_reader = mod_vfs
@@ -1512,6 +1505,9 @@ func _run_prefetch_decode(
 	var img_bytes := _image_byte_size(image)
 	_prefetch_mutex.lock()
 	if not job.claimed:
+		if _inflight_decode.get(key) != job:
+			_prefetch_mutex.unlock()
+			return
 		_inflight_decode.erase(key)
 	if image != null and (job.wanted or job.claimed) and _prefetch_current(key, task_epoch, task_key_epoch):
 		var entry := {"image": image, "bytes": img_bytes, "source": source_kind,
@@ -1887,12 +1883,15 @@ func invalidate(logical: String) -> void:
 	_prefetch_key_epochs[aud_key] = _prefetch_key_epoch_counter
 	if _prefetch_key_epochs.size() > MAX_PREFETCH_KEY_EPOCHS:
 		_prune_prefetch_key_epochs()
+	_inflight_decode.erase(tex_key)
 	if _pending_images.has(tex_key):
 		_pop_pending_image(tex_key)
 	if _pending_audio.has(aud_key):
 		_pop_pending_audio(aud_key)
 	_prefetch_mutex.unlock()
 	_erase_cache_key(tex_key)
+	if tex_key.begins_with("tex:save/"):
+		thumbnail_changed.emit(tex_key, null)
 	_erase_cache_key(aud_key)
 	_long_audio_cache.erase(aud_key)
 	if _long_audio_sizes.has(aud_key):
@@ -1951,6 +1950,8 @@ func _store(key: String, resource: Resource, size_bytes: int) -> void:
 	_sizes[key] = size_bytes
 	used_bytes += size_bytes
 	_evict()
+	if key.begins_with("tex:save/"):
+		thumbnail_changed.emit(key, resource)
 
 
 func _store_long_audio(key: String, stream: AudioStream, size_bytes: int = 0) -> void:

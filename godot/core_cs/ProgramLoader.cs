@@ -22,6 +22,7 @@ public static partial class ProgramLoader
         public MapDefinition Definition = null!;
         public List<Program> Events = new();
         public bool EventsDeferred;
+        public volatile ParsedMap? Hydrated;
     }
 
     private sealed class CachedPrograms
@@ -30,6 +31,8 @@ public static partial class ProgramLoader
         public DateTime WriteTimeUtc;
         public Dictionary<int, Program> CommonEvents = new();
         public List<ParsedMap> Maps = new();
+        public string SourcePath = "";
+        public int MapsOrdinal;
         public ProgramBinaryCodec? Binary;
         public bool HasDeferredMaps;
         public long LastAccessSeq;
@@ -90,7 +93,8 @@ public static partial class ProgramLoader
         return json;
     }
 
-    private static CachedPrograms? LoadArtifact(string jsonPath, bool deferNonTitleMaps = false, bool forceJson = false)
+    private static CachedPrograms? LoadArtifact(string jsonPath, bool deferNonTitleMaps = false, bool forceJson = false,
+        bool acceptDeferredCache = false, long? expectedGeneration = null)
     {
         try
         {
@@ -108,11 +112,12 @@ public static partial class ProgramLoader
 
             lock (CacheLock)
             {
+                if (expectedGeneration.HasValue && expectedGeneration.Value != _cacheGeneration) return null;
                 if (Artifacts.TryGetValue(key, out var cached))
                 {
                     if (cached.Length == fileLength && cached.WriteTimeUtc == writeTimeUtc)
                     {
-                        if (deferNonTitleMaps || !cached.HasDeferredMaps)
+                        if (deferNonTitleMaps || acceptDeferredCache || !cached.HasDeferredMaps)
                         {
                             cached.LastAccessSeq = ++_cacheAccessSequence;
                             return cached;
@@ -275,6 +280,8 @@ public static partial class ProgramLoader
             WriteTimeUtc = writeTimeUtc,
             CommonEvents = commonEvents,
             Maps = maps,
+            SourcePath = key,
+            MapsOrdinal = finalMapsOrdinal,
             HasDeferredMaps = hasDeferredMaps
         };
     }
@@ -491,7 +498,7 @@ public static partial class ProgramLoader
 
     private static ParsedMap? LoadBaseMap(string jsonPath, string mapFile, int? mapId, bool forceJson)
     {
-        var artifact = LoadArtifact(jsonPath, IsTitleMapFile(mapFile), forceJson);
+        var artifact = LoadArtifact(jsonPath, IsTitleMapFile(mapFile), forceJson, acceptDeferredCache: true);
         if (artifact == null) return null;
         if (artifact.Binary is { } index) return index.ReadMap(mapFile, mapId);
         var entry = FindMap(artifact, mapFile, mapId);

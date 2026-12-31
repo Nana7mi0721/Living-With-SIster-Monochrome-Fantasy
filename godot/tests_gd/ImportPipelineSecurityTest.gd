@@ -2343,6 +2343,8 @@ func _test_b4_overlays_isolation_and_mutex(work_dir: String, failures: Array[Str
 
 	ov.queue_free()
 	await get_tree().process_frame
+	mock_srv.free()
+	mock_imp.free()
 
 
 func _find_button_by_text(node: Node, target_text: String) -> Button:
@@ -3038,6 +3040,8 @@ func _test_mobile_pairing_input_mod_lan_and_error_surfacing(work_dir: String, fa
 	remove_child(ov)
 	ov.queue_free()
 	await get_tree().process_frame
+	mock_srv.free()
+	mock_android.free()
 
 
 ## The fallback FileDialog routes by the recorded mode, mirroring the native dialog callback.

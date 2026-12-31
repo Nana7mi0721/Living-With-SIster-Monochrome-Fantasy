@@ -65,6 +65,7 @@ var _states: Dictionary = {}       # number -> animation/effect state (fade, sli
 var _animating_slots: Dictionary = {}        # number -> true while _state_animating is true
 var _animating_scratch: Array[int] = []       # reusable copy of the animating slot set
 var _slot_trim := _PictureSlotTrimHelper.new()
+var _node_pool := preload("res://presentation_gd/PictureNodePoolHelper.gd").new()
 var _visible_system_ui_slots: Dictionary:
 	get:
 		return _slot_trim.visible_system_ui_slots
@@ -102,6 +103,28 @@ var _effects := _PictureEffects.new()
 
 func _init(p_assets: AssetDB = null) -> void:
 	assets = p_assets
+	if assets != null:
+		assets.thumbnail_changed.connect(_on_thumbnail_changed)
+
+
+func _on_thumbnail_changed(key: String, texture: Texture2D) -> void:
+	const SLOT := _PictureSlotTrimHelper.SAVE_PREVIEW_CARD_SLOT
+	var node: Control = _pictures.get(SLOT)
+	if node == null or not node.has_meta(&"texture_rect") or AssetDB._tex_cache_key(picture_file(SLOT)) != key:
+		return
+	var size := texture.get_size() if texture != null else Vector2.ZERO
+	(node.get_meta(&"texture_rect") as TextureRect).texture = texture
+	node.set_meta(&"base_size", size)
+	_base_sizes[SLOT] = size
+	_states[SLOT]["base_size"] = size
+	_hit_rect_cache.erase(SLOT)
+	_render_picture(SLOT)
+	_sync_system_ui_slot(SLOT)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE or what == NOTIFICATION_PREDELETE:
+		_node_pool.clear()
 
 
 func _ready() -> void:
@@ -747,10 +770,7 @@ func _free_picture(number: int) -> void:
 		var node: Control = _pictures[number]
 		_pictures.erase(number)
 		if is_instance_valid(node):
-			var parent := node.get_parent()
-			if parent != null:
-				parent.remove_child(node)
-			node.queue_free()
+			_node_pool.recycle(node)
 
 
 func _measure_text(source: String) -> Dictionary:
@@ -1141,18 +1161,15 @@ func _track_draw(number: int, file: String, text: String, args: Array, anchor: i
 
 
 func _build_picture(number: int, file: String, text: String, args: Array, anchor: int, kind: int, flags: Dictionary = {}) -> Control:
-	var holder := Control.new()
-	holder.name = "Pic%d" % number
-	holder.set_meta("slot_id", number)
-	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
 	var is_window := kind == 3 or kind == 4
 	var sys_spec := _PictureShapes.parse_sysgraphic(file) if is_window else {}
 	var texture: Texture2D = null
 	var resolved_file := file
 	var defer_hidden_restore := _PictureSlotTrimHelper.should_defer_hidden_restore(
 		_restoring_snapshot, is_window, sys_spec, file, _arg(args, 4, 255), assets)
-	if not defer_hidden_restore and sys_spec.is_empty() and not file.is_empty() and assets != null:
+	var defer_preview := number == _PictureSlotTrimHelper.SAVE_PREVIEW_CARD_SLOT and not is_window \
+		and assets != null and assets.defer_save_preview(file)
+	if not defer_preview and not defer_hidden_restore and sys_spec.is_empty() and not file.is_empty() and assets != null:
 		texture = assets.texture(file)
 		# Fall back to the SystemGraphic banner when Picture/title* is absent in unpacked trees.
 		if texture == null and not is_window \
@@ -1161,6 +1178,8 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 			if texture != null:
 				resolved_file = "SystemGraphic/TitleGraphic.png"
 
+	var holder := _node_pool.acquire(number, not is_window and (defer_preview or defer_hidden_restore or texture != null),
+		not is_window and not text.is_empty())
 	var size: Vector2
 	if is_window:
 		if (number == 12004 or number == 12005) and str(sys_spec.get("shape", "")) == "TRI":
@@ -1169,6 +1188,9 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		size = win_child.get_meta("window_size", win_child.size)
 		holder.add_child(win_child)
 		win_child.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	elif defer_preview:
+		size = Vector2.ZERO
+		holder.set_meta(&"resolved_file", file)
 	elif defer_hidden_restore:
 		size = Vector2.ZERO
 		_slot_trim.setup_deferred_hidden_holder(holder, number, resolved_file, maxi(1, _arg(args, 1, 1)), maxi(1, _arg(args, 2, 1)))
@@ -1187,31 +1209,15 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		holder.set_meta("split_columns", columns)
 		holder.set_meta("split_rows", rows)
 		holder.set_meta("resolved_file", resolved_file)
-		var rect := TextureRect.new()
-		rect.texture = shown
-		rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		rect.stretch_mode = TextureRect.STRETCH_SCALE
-		rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		rect.use_parent_material = true
-		holder.add_child(rect)
-		rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		holder.set_meta("texture_rect", rect)
+		(holder.get_meta(&"texture_rect") as TextureRect).texture = shown
 	elif not text.is_empty():
 		var layout := _measure_text(text)
 		size = layout["size"]
-		var label := _PictureTextLayout.PictureTextLabel.new()
+		var label := holder.get_child(0) as _PictureTextLayout.PictureTextLabel
 		label.runs = layout["runs"]
-		label.position = Vector2.ZERO
 		label.size = size
-		label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		label.use_parent_material = true
-		label.autowrap_mode = TextServer.AUTOWRAP_OFF
-		label.add_theme_font_override("font", UiSkin.font())
 		label.add_theme_font_size_override("font_size", int(layout["font_size"]))
-		label.add_theme_constant_override("outline_size", 0)
-		label.add_theme_color_override("font_color", Color(0, 0, 0, 0))
 		label.text = layout["text"]
-		holder.add_child(label)
 	elif file.is_empty() and text.is_empty() and (_arg(args, 4, 255) == 0 or kind == 2):
 		size = Vector2.ZERO
 	elif file.replace("\\", "/").to_lower().begins_with("save/"):
@@ -1680,6 +1686,8 @@ static func _pose_differs(a: Dictionary, b: Dictionary) -> bool:
 
 
 func tick() -> void:
+	if _node_pool.warming and not has_visible_system_ui() and not picture_file(150).begins_with("Picture/status_"):
+		_node_pool.warm_step()
 	if _visual_interp_enabled and not _visual_step_prepared:
 		begin_visual_step()
 	_visual_step_prepared = false
@@ -2057,9 +2065,14 @@ func trim_hidden_textures_for_background() -> int:
 
 
 func trim_for_stable_bedroom() -> int:
+	_node_pool.arm()
 	var count := _slot_trim.trim_hidden_textures(_pictures, _states, true)
 	assets.trim_for_stable_bedroom(_trimmed_texture_slots)
 	return count
+
+
+func stop_pool_warmup() -> void:
+	_node_pool.warming = false
 
 
 func _restore_trimmed_slot(number: int) -> bool:
@@ -2075,13 +2088,11 @@ func trimmed_texture_count() -> int:
 
 
 func clear_pictures() -> void:
+	_node_pool.warming = false
 	for number in _pictures.keys():
 		var node: Control = _pictures[number]
 		if is_instance_valid(node):
-			var parent := node.get_parent()
-			if parent != null:
-				parent.remove_child(node)
-			node.queue_free()
+			_node_pool.recycle(node)
 	_pictures.clear()
 	_cmds.clear()
 	_base_sizes.clear()

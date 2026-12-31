@@ -2838,6 +2838,8 @@ func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Ve
 
 
 func _prefetch_map_scene_textures(map_id: int) -> void:
+	if map_id != 1005:
+		stage.stop_pool_warmup()
 	_import_save.defer_map_prefetch(map_id)
 
 
@@ -3153,6 +3155,8 @@ func _compute_drawer_tab_context(save_ui: bool) -> String:
 func _sync_mobile_and_overlay_state(delta: float) -> void:
 	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
 	var save_ui := _save_load_ui_active()
+	if save_ui or (_import_save_instance != null and _import_save_instance.thumbnail_page >= 0):
+		_import_save.sync_save_page_thumbnails(save_ui, assets, session)
 	var modal := _modal_window_open()
 	_sync_save_arrow_hover(save_ui)
 	if router != null:

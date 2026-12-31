@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
@@ -329,6 +330,8 @@ public partial class GameSessionController : Node
     public void InvalidateSaveCache() => TrySessionAction(s => s.InvalidateSaveCache());
     public bool LoadGame() => TrySessionBool(s => s.LoadGame());
     private int _mapTilesWarmStarted;
+    private ConcurrentDictionary<int, byte> _warmMaps = new();
+    private (int Session, long Programs) _warmGeneration;
 
     public bool LoadGameFrom(string path) => TrySessionBool(s => s.LoadGameFrom(path));
     public bool LoadGameFromSlot(int slot) => TrySessionBool(s => s.LoadGameFromSlot(slot));
@@ -354,6 +357,26 @@ public partial class GameSessionController : Node
             GD.PushError($"[GameSessionController] GetCachedSlotPrefetchAssets({slot}) failed: {PathRedactor.Redact(ex.Message)}");
         }
         return result;
+    }
+
+    public void WarmMapProgramAsync(int mapId)
+    {
+        if (_session == null || mapId <= 0) return;
+        long generation = ProgramLoader.CacheGeneration;
+        if (_warmGeneration != (Generation, generation))
+        {
+            _warmGeneration = (Generation, generation);
+            _warmMaps = new();
+        }
+        // A retired worker can only release its own generation's reservation.
+        var maps = _warmMaps;
+        if (!maps.TryAdd(mapId, 0)) return;
+        string path = DefaultDataPath();
+        _ = Task.Run(() =>
+        {
+            if (!ProgramLoader.WarmMapById(path, mapId, generation))
+                maps.TryRemove(mapId, out _);
+        });
     }
 
     public void WarmMapTilesAsync(string mapTilesPath)

@@ -78,6 +78,78 @@ public sealed class ProgramBinaryEquivalenceTests : IDisposable
     }
 
     [Fact]
+    public void WarmMapByIdSharesOnlyTheRequestedBinaryRecordAndHonorsOverlayChanges()
+    {
+        Assert.False(ProgramLoader.WarmMapById(JsonPath, 0));
+        Assert.Equal(0, ProgramLoader.CachedArtifactCount);
+        var index = ProgramLoader.LoadBootIndex(JsonPath)!;
+        Assert.False(ProgramLoader.WarmMapById(JsonPath, 99999));
+        var overlay = new ModProgramOverlay();
+        var mod = new MapDefinition { Id = 3, File = "Room.mps", Name = "override" };
+        overlay.Maps.Add(new WolfParsedMap { Id = mod.Id, File = mod.File, Definition = mod });
+        ProgramLoader.SetModOverlay(overlay);
+        Assert.True(ProgramLoader.WarmMapById(JsonPath, 3));
+        Assert.Same(mod, ProgramLoader.LoadMap(JsonPath, "", 3));
+        Assert.Equal(0, index.LoadedMapCount);
+        long oldGeneration = ProgramLoader.CacheGeneration;
+        ProgramLoader.ClearModOverlay();
+        Assert.False(ProgramLoader.WarmMapById(BinaryPath, 3, oldGeneration));
+        Assert.Equal(0, index.LoadedMapCount);
+        Assert.True(ProgramLoader.WarmMapById(JsonPath, 3));
+        Assert.Equal(1, index.LoadedMapCount);
+        Assert.Equal(0, index.LoadedCommonCount);
+        var room = index.ReadMap("", 3)!;
+        Assert.Same(room.Definition, ProgramLoader.LoadMap(JsonPath, "Room.mps"));
+        Assert.Same(room.Events[0], ProgramLoader.LoadMapEvent(BinaryPath, "Room.mps", 8));
+        Assert.Equal(1, index.LoadedMapCount);
+        ProgramLoader.ClearCache();
+        Assert.Equal(0, ProgramLoader.LoadBootIndex(JsonPath)!.LoadedMapCount);
+    }
+
+    [Fact]
+    public void WarmMapByIdHydratesOnlyTheTargetInTheFinalJsonMapsArray()
+    {
+        File.Delete(BinaryPath);
+        // An invalid unrelated event body makes any eager parse of the whole artifact fail.
+        string json = FixtureJson.Replace("\"maps\":[", """
+            "maps":[{"id":3,"file":"ignored.mps"}],
+            "maps":[{"id":7,"file":"later.mps","events":[{"id":"invalid"}]},
+            """);
+        File.WriteAllText(JsonPath, json);
+        var common = ProgramLoader.PreloadCommonEventsForBoot(JsonPath);
+        var title = ProgramLoader.LoadMap(JsonPath, "TitleMap.mps");
+        Assert.NotNull(title);
+        Assert.True(ProgramLoader.WarmMapById(JsonPath, 3));
+        var room = ProgramLoader.LoadMap(JsonPath, "", 3);
+        Assert.NotNull(room);
+        Assert.Same(room.Events[0].Pages[1].Program, ProgramLoader.LoadMapEvents(JsonPath, "Room.mps")[0]);
+        Assert.Same(room, ProgramLoader.LoadMap(JsonPath, "Room.mps"));
+        Assert.False(ProgramLoader.WarmMapById(JsonPath, 7));
+        Assert.Same(title, ProgramLoader.LoadMap(JsonPath, "TitleMap.mps"));
+        Assert.Same(common[5], ProgramLoader.PreloadCommonEventsForBoot(JsonPath)[5]);
+        Assert.Same(room, ProgramLoader.LoadMap(JsonPath, "", 3));
+    }
+
+    [Fact]
+    public void InvalidatedMapWarmCannotPublishItsDeferredJsonBody()
+    {
+        File.Delete(BinaryPath);
+        ProgramLoader.PreloadCommonEventsForBoot(JsonPath);
+        try
+        {
+            ProgramLoader.BeforeArtifactPublish = _ => ProgramLoader.ClearCache();
+            Assert.False(ProgramLoader.WarmMapById(JsonPath, 3));
+            Assert.Equal(0, ProgramLoader.CachedArtifactCount);
+        }
+        finally
+        {
+            ProgramLoader.BeforeArtifactPublish = null;
+        }
+        Assert.True(ProgramLoader.WarmMapById(JsonPath, 3));
+        Assert.Equal("gate", ProgramLoader.LoadMapEvent(JsonPath, "Room.mps", 8)!.Title);
+    }
+
+    [Fact]
     public void SyntheticRecordsMatchStreamingAndKeepArgumentMetadata()
     {
         CompareArtifacts(JsonPath, BinaryPath, 7, 2);
