@@ -6,6 +6,11 @@ const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 
+# The Android importer outlives scenes. A late callback must never match a new scene's export.
+static var _export_token_mutex := Mutex.new()
+static var _export_sequence := 0
+static var _detached_exports: Dictionary = {}
+
 var _host_ref: WeakRef
 
 
@@ -344,6 +349,51 @@ func retire_active_android_export(token: int) -> void:
 	set_android_export_state(false, "save", 0)
 
 
+func detach_android_exports() -> void:
+	var h := _host()
+	if h == null or h._android_retired_export_tokens.is_empty():
+		return
+	var importer := get_android_importer()
+	if importer == null:
+		return
+	var id := importer.get_instance_id()
+	if not _detached_exports.has(id):
+		_detached_exports[id] = {}
+		_set_detached_export_callbacks(importer, true)
+	var pending: Dictionary = _detached_exports[id]
+	for entry in h._android_retired_export_tokens:
+		pending[entry["token"]] = entry["dir"]
+	h._android_retired_export_tokens.clear()
+	h._android_retired_export_dirs.clear()
+
+
+static func _set_detached_export_callbacks(importer: Object, enabled: bool) -> void:
+	var tokenized := android_plugin_can_connect(importer, "save_exported_with_token")
+	var callback := _finish_detached_export.bind(importer) if tokenized else _finish_detached_export.bind(-1, importer)
+	for signal_name in ["save_exported", "save_export_failed"]:
+		var event: String = signal_name + ("_with_token" if tokenized else "")
+		if enabled:
+			importer.connect(event, callback)
+		else:
+			importer.disconnect(event, callback)
+
+
+static func _finish_detached_export(_message: String, token: int, importer: Object) -> void:
+	var id := importer.get_instance_id()
+	var pending: Dictionary = _detached_exports[id]
+	if token < 0:
+		token = pending.keys()[0]
+	if not pending.has(token):
+		return
+	var dir_path: String = pending[token]
+	pending.erase(token)
+	_SaveTransferArchive.unregister_active_transfer_path(dir_path)
+	_SaveTransferArchive.remove_dir_recursive(dir_path)
+	if pending.is_empty():
+		_set_detached_export_callbacks(importer, false)
+		_detached_exports.erase(id)
+
+
 func cleanup_retired_android_export_dirs() -> void:
 	var h := _host()
 	if h == null:
@@ -387,7 +437,10 @@ func reject_if_android_export_busy() -> bool:
 	var h := _host()
 	if h == null:
 		return false
-	if not bool(android_export_state_snapshot().get("in_flight", false)):
+	var importer := get_android_importer()
+	var waiting_for_legacy := importer != null and _detached_exports.has(importer.get_instance_id()) \
+		and not android_plugin_can_connect(importer, "save_exported_with_token")
+	if not waiting_for_legacy and not bool(android_export_state_snapshot().get("in_flight", false)):
 		return false
 	if h._transfer_status != null:
 		h._transfer_status.text = "正在导出存档，请等待当前导出完成..."
@@ -480,13 +533,10 @@ func disconnect_android_export_signals() -> void:
 
 
 func next_android_export_token() -> int:
-	var h := _host()
-	if h == null:
-		return 0
-	h._android_export_state_mutex.lock()
-	h._android_export_seq += 1
-	var token: int = h._android_export_seq
-	h._android_export_state_mutex.unlock()
+	_export_token_mutex.lock()
+	_export_sequence += 1
+	var token := _export_sequence
+	_export_token_mutex.unlock()
 	return token
 
 
@@ -700,7 +750,8 @@ func handle_android_export_callback(succeeded: bool, message: String, callback_t
 	var kind := str(snapshot.get("kind", "save"))
 	set_android_export_state(false, "save", 0)
 	cleanup_android_export_temp()
-	cleanup_retired_android_export_dirs()
+	if callback_token < 0:
+		cleanup_retired_android_export_dirs()
 	if kind == "diagnostics":
 		h.show_toast("诊断日志已调起系统分享" if succeeded else "诊断日志已复制到剪贴板")
 		return

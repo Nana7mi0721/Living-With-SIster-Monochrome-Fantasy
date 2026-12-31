@@ -1706,8 +1706,20 @@ func _test_mod_vfs_and_font_integration(base: String, delta_pack_path: String, f
 		}],
 		"warnings": [],
 	})
-	if not FileAccess.file_exists(batch_mods_dir.path_join("LAN_Daseson.zip")) or not acked_batches.has("mod_batch_01"):
-		failures.append("present_import_batch must auto-route Mod .zip into mods_dir and ack batch")
+	if FileAccess.file_exists(batch_mods_dir.path_join("LAN_Daseson.zip")) or not acked_batches.has("mod_batch_01"):
+		failures.append("present_import_batch must reject silent Mod .zip install from save-mode LAN upload and ack batch")
+	overlays.present_import_batch({
+		"batch_id": "mod_batch_02",
+		"source": "android_open_in",
+		"files": [{
+			"staging_path": mod_zip_path,
+			"display_name": "OpenIn_Daseson.zip",
+			"size_bytes": 128,
+		}],
+		"warnings": [],
+	})
+	if not FileAccess.file_exists(batch_mods_dir.path_join("OpenIn_Daseson.zip")) or not acked_batches.has("mod_batch_02"):
+		failures.append("present_import_batch must still route system open-in Mod .zip into mods_dir and ack batch")
 	overlays.close_save_transfer()
 	overlays.open_mod_manager(batch_mods_dir, vfs, true)
 	if not overlays.mod_manager_open() or not overlays.is_modal_open():

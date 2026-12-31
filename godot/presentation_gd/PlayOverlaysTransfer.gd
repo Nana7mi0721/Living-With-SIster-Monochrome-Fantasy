@@ -202,12 +202,7 @@ func close_non_fault_modals() -> void:
 		_ios_picker_mode = "abandoned"
 	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
-	var active_android_snap := _android_export_state_snapshot()
-	if bool(active_android_snap.get("in_flight", false)):
-		_retire_active_android_export(int(active_android_snap.get("token", 0)))
-	else:
-		_cleanup_android_export_temp()
-		_cleanup_retired_android_export_dirs()
+	_release_android_export()
 	_clear_pending_import()
 	if _transfer_root != null:
 		_transfer_root.visible = false
@@ -986,12 +981,7 @@ func close_save_transfer() -> void:
 		_ios_picker_mode = "abandoned"
 	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
-	var active_android_snap := _android_export_state_snapshot()
-	if bool(active_android_snap.get("in_flight", false)):
-		# Defer deleting the active temp directory so a running native background copy is never truncated.
-		_retire_active_android_export(int(active_android_snap.get("token", 0)))
-	else:
-		_cleanup_android_export_temp()
+	_release_android_export()
 	_clear_pending_import()
 	_set_transfer_view("main")
 	if _transfer_root != null:
@@ -999,17 +989,24 @@ func close_save_transfer() -> void:
 	save_transfer_closed.emit()
 
 
+func _release_android_export() -> void:
+	var snapshot := _android_export_state_snapshot()
+	if snapshot["in_flight"]:
+		_retire_active_android_export(snapshot["token"])
+	else:
+		_cleanup_android_export_temp()
+
+
 func _exit_tree() -> void:
 	_reset_touch_scroll()
 	if _lan_transfer_helper != null:
 		stop_lan_upload_server()
-	if _native_file_picker_helper != null:
+	if _native_file_picker_helper != null or not _android_export_temp_dir.is_empty():
+		_release_android_export()
+		_native_picker_helper().detach_android_exports()
 		_disconnect_android_export_signals()
 		_ios_picker_mode = ""
 		_cleanup_ios_export_temp()
-		_set_android_export_state(false, "save")
-		_cleanup_android_export_temp()
-		_cleanup_retired_android_export_dirs()
 	_clear_pending_import()
 
 

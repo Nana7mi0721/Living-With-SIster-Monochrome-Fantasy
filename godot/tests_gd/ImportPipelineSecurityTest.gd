@@ -238,6 +238,9 @@ func run_suite() -> bool:
 	_test_import_staging_queue(temp_root.path_join("staging"), failures)
 	_test_symlink_and_alias_paths(temp_root.path_join("symtest"), failures)
 	_test_lan_upload_server(temp_root.path_join("lan"), failures)
+	_test_lan_save_batches_reject_mods(temp_root.path_join("lan_save_mods"), failures)
+	_test_android_export_scene_exit(temp_root.path_join("android_exit"), failures)
+	_test_single_zip_thumbnail_source_slot(temp_root.path_join("slot_thumbnails"), failures)
 	_test_qr_code_generator(failures)
 	_test_ios_and_overlays(temp_root.path_join("overlays"), failures)
 	_test_save_transfer_archive_zip_security(temp_root.path_join("zipsec"), failures)
@@ -742,6 +745,155 @@ func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) 
 		failures.append("TCP port %d was not released after StopServer (listen err=%d)" % [port, bind_err])
 	else:
 		rebind.stop()
+
+
+func _test_lan_save_batches_reject_mods(work_dir: String, failures: Array[String]) -> void:
+	var mods_dir := work_dir.path_join("mods")
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(mods_dir)
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var zip_path := work_dir.path_join("sample.zip")
+	_write_single_entry_zip(zip_path, "Data/Picture/sample.png", Image.create(2, 2, false, Image.FORMAT_RGB8).save_png_to_buffer())
+	var overlays := _PlayOverlays.new()
+	add_child(overlays)
+	overlays._mods_dir = mods_dir
+	overlays.open_save_transfer(save_dir)
+	var acked: Array[String] = []
+	var installed: Array[String] = []
+	overlays.import_batch_acknowledged.connect(func(id: String) -> void: acked.append(id))
+	overlays.mod_imported.connect(func(mod_name: String, _scripts: bool) -> void: installed.append(mod_name))
+	var files := [{"staging_path": zip_path, "display_name": "sample.zip"}]
+	for source: String in ["lan_upload", "lan_http_upload", "lan_peer_pull", ""]:
+		acked.clear()
+		var batch_id := source if not source.is_empty() else "lan_missing_source"
+		if source.is_empty():
+			overlays._set_transfer_view("lan_qr")
+		overlays.present_import_batch({"batch_id": batch_id, "source": source, "files": files})
+		if acked != [batch_id] or not overlays._pending_import_batch_id.is_empty():
+			failures.append("%s must acknowledge a rejected Mod exactly once" % batch_id)
+		if overlays.save_transfer_view() != "main" or not overlays._transfer_status.text.contains("Mod 管理 → 局域网导入 Mod"):
+			failures.append("%s must direct Mod uploads to the Mod Manager" % batch_id)
+		if not installed.is_empty() or not DirAccess.get_files_at(mods_dir).is_empty() or not DirAccess.get_directories_at(mods_dir).is_empty():
+			failures.append("%s must not install or enable a Mod from a save transfer" % batch_id)
+	acked.clear()
+	overlays.present_import_batch({"batch_id": "open_in", "source": "ios_open_in_warm", "files": files})
+	if installed.size() != 1 or acked != ["open_in"] or not FileAccess.file_exists(mods_dir.path_join("sample.zip")):
+		failures.append("the same valid Mod ZIP must still import through system Open-In")
+	overlays.free()
+
+
+func _test_single_zip_thumbnail_source_slot(work_dir: String, failures: Array[String]) -> void:
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var payload := '{"schema":"lwsmf.save","schema_version":3,"vars":[1]}'.to_utf8_buffer()
+	var jpg := Image.create(2, 2, false, Image.FORMAT_RGB8).save_jpg_to_buffer()
+	var target := save_dir.path_join("save2.jpg")
+	for name: String in ["save02.jpg", "save2.jpg", "save01.jpg", "save1.jpg"]:
+		var zip_path := work_dir.path_join(name + ".zip")
+		_write_bytes(zip_path, _build_stored_zip([
+			{"name": "save_01.json", "data": payload},
+			{"name": name, "data": jpg},
+		]))
+		var info := SaveTransferArchive.inspect_import_file(zip_path, null, save_dir)
+		if not info.get("ok", false) or info.get("mode") != "single" or info.get("suggested_slot") != 1:
+			failures.append("%s must preserve the single save and its source slot" % name)
+			continue
+		var matches := name in ["save01.jpg", "save1.jpg"]
+		if info["single_thumbnail_entry"] != (name if matches else "") or info["thumbnail_count"] != int(matches):
+			failures.append("single-slot inspection must count only matching thumbnails for %s" % name)
+		if not matches and not str(info["issues"]).contains("栏位不一致"):
+			failures.append("single-slot inspection must explain why %s was skipped" % name)
+		_write_bytes(save_dir.path_join("save_02.json"), '{"vars":[0]}'.to_utf8_buffer())
+		_write_bytes(target, "stale".to_utf8_buffer())
+		var result := SaveTransferArchive.apply_single_import_to_slot(info, zip_path, 2, save_dir)
+		if not result.get("ok", false) or FileAccess.get_file_as_bytes(save_dir.path_join("save_02.json")) != payload:
+			failures.append("the selected slot must receive the save regardless of %s" % name)
+		if result.get("thumbnail_imported") != matches or FileAccess.file_exists(target) != matches:
+			failures.append("the thumbnail must match the source slot even when %s matches the destination" % name)
+		elif matches and FileAccess.get_file_as_bytes(target) != jpg:
+			failures.append("%s must replace the stale thumbnail with the original JPEG bytes" % name)
+		if not matches:
+			info["single_thumbnail_entry"] = name
+			info["suggested_slot"] = 2
+			var rechecked := SaveTransferArchive.apply_single_import_to_slot(info, zip_path, 2, save_dir)
+			if not rechecked.get("ok", false) or rechecked.get("thumbnail_imported", true) or FileAccess.file_exists(target):
+				failures.append("apply must recheck %s against the save entry even with inconsistent inspection data" % name)
+
+
+func _android_export_overlay(save_dir: String, importer: Object) -> PlayOverlays:
+	var overlays := _PlayOverlays.new()
+	add_child(overlays)
+	overlays._android_feature_override = 1
+	overlays._ios_feature_override = 0
+	overlays._android_importer_override = importer
+	overlays.open_save_transfer(save_dir)
+	overlays._open_export_step2("single", 1)
+	overlays._on_export_format_chosen("native.json")
+	return overlays
+
+
+func _test_android_export_scene_exit(save_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var payload := '{"schema":"lwsmf.save","schema_version":3,"vars":[1]}'.to_utf8_buffer()
+	_write_bytes(save_dir.path_join("save_01.json"), payload)
+	var importer := MockTokenizedAndroidImporter.new()
+	var overlays := _android_export_overlay(save_dir, importer)
+	overlays._execute_android_local_export()
+	overlays.close_save_transfer()
+	overlays.close_non_fault_modals()
+	overlays.open_save_transfer(save_dir)
+	overlays._execute_android_local_export()
+	overlays.free()
+	SaveTransferArchive.cleanup_stale_transfer_caches()
+	if importer.local_export_calls.size() != 2:
+		failures.append("expected a retired and an active Android local export before scene exit")
+		importer.free()
+		return
+	var first: Dictionary = importer.local_export_calls[0]
+	var second: Dictionary = importer.local_export_calls[1]
+	for request in importer.local_export_calls:
+		var path: String = request["source_path"]
+		if not SaveTransferArchive._is_active_transfer_path(path) or FileAccess.get_file_as_bytes(path) != payload:
+			failures.append("scene exit and cache cleanup must preserve each in-flight Android source byte for byte")
+	var next_scene := _android_export_overlay(save_dir, importer)
+	next_scene._execute_android_local_export()
+	var current_dir := next_scene._android_export_temp_dir
+	var current_token := next_scene._android_export_token
+	importer.save_exported_with_token.emit("done", second["token"])
+	var completed_dir: String = second["source_path"].get_base_dir()
+	if DirAccess.dir_exists_absolute(completed_dir) or SaveTransferArchive._is_active_transfer_path(completed_dir):
+		failures.append("native success after scene exit must delete and unregister only the completed export")
+	if not FileAccess.file_exists(first["source_path"]):
+		failures.append("a later export finishing first must not remove the retired export")
+	importer.save_export_failed_with_token.emit("cancelled", first["token"])
+	var retired_dir: String = first["source_path"].get_base_dir()
+	if DirAccess.dir_exists_absolute(retired_dir) or SaveTransferArchive._is_active_transfer_path(retired_dir):
+		failures.append("native failure after scene exit must delete and unregister the retired export")
+	if not next_scene._android_export_in_flight or not DirAccess.dir_exists_absolute(current_dir):
+		failures.append("callbacks belonging to the previous scene must not complete the new scene's export")
+	importer.save_exported_with_token.emit("done", current_token)
+	var idle_path := next_scene._prepare_android_export_temp_file("native.json", "idle.json")
+	next_scene.free()
+	if idle_path.is_empty() or DirAccess.dir_exists_absolute(idle_path.get_base_dir()) or SaveTransferArchive._is_active_transfer_path(idle_path):
+		failures.append("scene exit must delete and unregister an idle Android export directory")
+	importer.free()
+
+	var legacy := MockAndroidImporter.new()
+	var old_scene := _android_export_overlay(save_dir, legacy)
+	old_scene._execute_android_local_export()
+	var legacy_dir := old_scene._android_export_temp_dir
+	old_scene.close_save_transfer()
+	old_scene.free()
+	if not DirAccess.dir_exists_absolute(legacy_dir) or not SaveTransferArchive._is_active_transfer_path(legacy_dir):
+		failures.append("a tokenless Android export must survive closing the transfer and freeing its scene")
+	var replacement := _android_export_overlay(save_dir, legacy)
+	if not replacement._reject_if_android_export_busy():
+		failures.append("a replacement scene must wait for the outstanding tokenless callback")
+	legacy.save_exported.emit("done")
+	if replacement._reject_if_android_export_busy() or DirAccess.dir_exists_absolute(legacy_dir) or SaveTransferArchive._is_active_transfer_path(legacy_dir):
+		failures.append("a tokenless completion after scene exit must release its source")
+	replacement.free()
+	legacy.free()
 
 
 func _test_qr_code_generator(failures: Array[String]) -> void:

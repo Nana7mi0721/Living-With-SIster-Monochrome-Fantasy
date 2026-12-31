@@ -418,6 +418,8 @@ func _open_import_slot_picker(info: Dictionary) -> void:
 		parts.append("原档栏位 %02d 超出 %d 槽上限，已自动建议栏位 %02d" % [remapped_from, MAX_VISIBLE_SAVE_SLOTS, _transfer_selected_slot])
 	if int(info.get("thumbnail_count", 0)) > 0:
 		parts.append("含缩略图（将自动随目标栏位重命名）")
+	for issue in info.get("issues", []):
+		parts.append(str(issue))
 	var summary := str(info.get("summary", ""))
 	if not summary.is_empty():
 		parts.append("摘要：%s" % summary)
@@ -529,7 +531,9 @@ func present_import_batch(batch: Dictionary) -> void:
 		var orig_leaf := str(entry.get("display_name", "")).get_file()
 		var info := inspect_import_file(staged_path, _transfer_session, _transfer_save_dir, orig_leaf)
 		if not bool(info.get("ok", false)):
-			if has_method("_try_import_as_mod_zip"):
+			# LAN Mod installation requires the separate Mod Manager route.
+			var from_lan := _transfer_view == "lan_qr" or source.strip_edges().to_lower().begins_with("lan_")
+			if not from_lan and has_method("_try_import_as_mod_zip"):
 				var mod_res: Dictionary = call("_try_import_as_mod_zip", staged_path, orig_leaf)
 				if bool(mod_res.get("handled", false)):
 					_set_transfer_view("main")
@@ -555,6 +559,8 @@ func present_import_batch(batch: Dictionary) -> void:
 			_set_transfer_view("main")
 			if _transfer_status != null:
 				_transfer_status.text = str(info.get("error", "存档校验失败"))
+				if from_lan and info.get("source_kind") == "zip":
+					_transfer_status.text += "。局域网传档仅接收存档。若要安装 Mod，请使用「Mod 管理 → 局域网导入 Mod」。"
 			if not batch_id.is_empty():
 				import_batch_acknowledged.emit(batch_id)
 			return

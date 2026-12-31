@@ -627,6 +627,15 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 	return result
 
 
+static func _matching_single_thumbnail(entry: String, source_slot: int, issues: Array[String]) -> String:
+	if entry.is_empty():
+		return ""
+	if source_slot > 0 and thumbnail_slot_from_name(entry) == source_slot:
+		return entry
+	issues.append("缩略图与源存档的栏位不一致，已跳过缩略图")
+	return ""
+
+
 static func inspect_import_file(path: String, session_ctrl: Object = null, save_dir: String = "", orig_name: String = "") -> Dictionary:
 	if path.is_empty() or not FileAccess.file_exists(path):
 		return {"ok": false, "error": "无法读取所选存档文件"}
@@ -648,6 +657,7 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 		var has_hbox_bundle := bool(zip_info.get("has_hbox_bundle", false))
 		var has_quicksave := bool(zip_info.get("has_quicksave", false))
 		var slots: Array[int] = _to_int_array(zip_info.get("slots", []))
+		var issues := _to_string_array(zip_info.get("issues", []))
 		var mode := "batch"
 		var single_entry := ""
 		var single_thumb := ""
@@ -656,9 +666,9 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 				and not has_quicksave and meta_entries.is_empty() and thumb_entries.size() <= 1:
 			mode = "single"
 			single_entry = str(slot_entries[0])
-			if thumb_entries.size() == 1:
-				single_thumb = str(thumb_entries[0])
 			suggested_slot = slots[0] if not slots.is_empty() else slot_from_entry_name(single_entry)
+			if thumb_entries.size() == 1:
+				single_thumb = _matching_single_thumbnail(str(thumb_entries[0]), suggested_slot, issues)
 		elif slot_entries.is_empty() and system_entries.size() == 1 and not has_hbox_bundle \
 				and not has_quicksave and thumb_entries.is_empty():
 			mode = "system_only"
@@ -676,12 +686,12 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 			"suggested_slot": suggested_slot,
 			"has_system": not system_entries.is_empty(),
 			"has_quicksave": has_quicksave,
-			"thumbnail_count": thumb_entries.size(),
+			"thumbnail_count": 0 if mode == "single" and single_thumb.is_empty() else thumb_entries.size(),
 			"single_entry_name": single_entry,
 			"single_thumbnail_entry": single_thumb,
 			"summary": str(zip_info.get("summary", "")),
 			"losses": _to_string_array(zip_info.get("losses", [])),
-			"issues": _to_string_array(zip_info.get("issues", [])),
+			"issues": issues,
 			"zip_info": zip_info,
 		}
 
@@ -1196,7 +1206,9 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 
 	if source_kind == "zip":
 		var entry_name := str(inspect_info.get("single_entry_name", ""))
-		var thumb_entry := str(inspect_info.get("single_thumbnail_entry", ""))
+		var thumb_entry := _matching_single_thumbnail(
+			str(inspect_info.get("single_thumbnail_entry", "")), slot_from_entry_name(entry_name), issues
+		)
 		if entry_name.is_empty():
 			_release_zip_snapshot(snap_zip_path)
 			if create_snapshot:
