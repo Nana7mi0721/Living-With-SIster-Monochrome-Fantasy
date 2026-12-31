@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -16,6 +17,8 @@ namespace Lwsmf.Core.Tests;
 
 public sealed class ProgramLoaderModCacheTests
 {
+    private const string ActiveProfileHash = "0123456789abcdef";
+
     private const string SampleProgramsJson = """
     {
       "common_events": [
@@ -43,6 +46,134 @@ public sealed class ProgramLoaderModCacheTests
       ]
     }
     """;
+
+    private static string? PrepareModCacheDirectory(string cacheRoot, string profileHash)
+    {
+        MethodInfo method = typeof(WolfDataLoader).GetMethod(
+            "PrepareCacheDirectory",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        return (string?)method.Invoke(null, [cacheRoot, profileHash]);
+    }
+
+    private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static void WriteWolfTStr(BinaryWriter writer, string value)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(value);
+        writer.Write((uint)(bytes.Length + 1));
+        writer.Write(bytes);
+        writer.Write((byte)0);
+    }
+
+    private static void WriteModSlots(BinaryWriter writer, IReadOnlyList<int> opcodes)
+    {
+        writer.Write((uint)opcodes.Count);
+        for (int i = 0; i < opcodes.Count; i++)
+        {
+            writer.Write((byte)1);
+            writer.Write((uint)opcodes[i]);
+            writer.Write((byte)0);
+            writer.Write((byte)0);
+            writer.Write((byte)0);
+        }
+    }
+
+    private static byte[] BuildCommonEventWithSlots(IReadOnlyList<int> opcodes)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+        writer.Write(new byte[] { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C });
+        writer.Write((byte)0x55);
+        writer.Write(new byte[] { (byte)'F', (byte)'C', 0x00 });
+        writer.Write((byte)0xC9);
+        writer.Write((uint)1);
+        writer.Write((byte)0x8E);
+        writer.Write((uint)1);
+        writer.Write((byte)0);
+        writer.Write((uint)0);
+        writer.Write((uint)0);
+        writer.Write((byte)0);
+        writer.Write((byte)0);
+        WriteWolfTStr(writer, "Nested");
+        WriteModSlots(writer, opcodes);
+        writer.Write(new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00 });
+        WriteWolfTStr(writer, "");
+        writer.Write((byte)0x8F);
+        writer.Write((uint)0);
+        writer.Write((uint)0);
+        writer.Write((uint)0);
+        writer.Write((uint)0);
+        writer.Write((uint)0);
+        writer.Write((byte)0x90);
+        writer.Write((uint)0);
+        for (int i = 0; i < 100; i++) WriteWolfTStr(writer, "");
+        writer.Write((byte)0x91);
+        writer.Write(new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00 });
+        writer.Write((byte)0x92);
+        WriteWolfTStr(writer, "");
+        writer.Write(Program.NoReturnValue);
+        writer.Write((byte)0x92);
+        writer.Write((byte)0x90);
+        writer.Flush();
+        return stream.ToArray();
+    }
+
+    private static byte[] BuildMapWithSlots(IReadOnlyList<int> opcodes)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+        writer.Write(new byte[]
+        {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            (byte)'W', (byte)'O', (byte)'L', (byte)'F', (byte)'M', 0
+        });
+        writer.Write((byte)0x55);
+        writer.Write(new byte[] { 0, 0, 0 });
+        writer.Write((uint)100);
+        writer.Write((byte)0x65);
+        WriteWolfTStr(writer, "NestedMap");
+        writer.Write((uint)0);
+        writer.Write((uint)1);
+        writer.Write((uint)1);
+        writer.Write((uint)1);
+        writer.Write(uint.MaxValue);
+        writer.Write((byte)0x6F);
+        writer.Write((uint)12345);
+        writer.Write((uint)1);
+        WriteWolfTStr(writer, "NestedEvent");
+        writer.Write((uint)0);
+        writer.Write((uint)0);
+        writer.Write((uint)1);
+        writer.Write((uint)0);
+        writer.Write((byte)0x79);
+        writer.Write((uint)0);
+        WriteWolfTStr(writer, "");
+        writer.Write(new byte[5]);
+        writer.Write(new byte[4]);
+        for (int i = 0; i < 4; i++) writer.Write((uint)0);
+        for (int i = 0; i < 4; i++) writer.Write(0);
+        writer.Write(new byte[6]);
+        writer.Write((uint)0);
+        WriteModSlots(writer, opcodes);
+        writer.Write((uint)0);
+        writer.Write(new byte[3]);
+        writer.Write((byte)0x7A);
+        writer.Write((byte)0x70);
+        writer.Write((byte)0x66);
+        writer.Flush();
+        return stream.ToArray();
+    }
 
     [Theory]
     [InlineData(false, false)]
@@ -265,6 +396,95 @@ public sealed class ProgramLoaderModCacheTests
             MapTileData.ClearCache();
             Directory.Delete(tmp, recursive: true);
         }
+    }
+
+    [Fact]
+    public void ModCachePreparation_RejectsReparsePathsAndPrunesOnlyOwnedHashDirectories()
+    {
+        string tmp = CreateTempDir("mod_cache_reparse");
+        var links = new List<string>();
+        try
+        {
+            string externalRoot = Path.Combine(tmp, "external-root");
+            Directory.CreateDirectory(externalRoot);
+            string externalMarker = Path.Combine(externalRoot, "keep.txt");
+            File.WriteAllText(externalMarker, "external");
+
+            string linkedRoot = Path.Combine(tmp, "cache-link");
+            if (TryCreateDirectoryLink(linkedRoot, externalRoot))
+            {
+                links.Add(linkedRoot);
+                Assert.Null(PrepareModCacheDirectory(linkedRoot, ActiveProfileHash));
+                Assert.Equal("external", File.ReadAllText(externalMarker));
+            }
+
+            string cacheRoot = Path.Combine(tmp, "cache");
+            Directory.CreateDirectory(cacheRoot);
+            string target = Path.Combine(cacheRoot, ActiveProfileHash);
+            File.WriteAllText(target, "regular file");
+            Assert.Null(PrepareModCacheDirectory(cacheRoot, ActiveProfileHash));
+            File.Delete(target);
+
+            string targetExternal = Path.Combine(tmp, "target-external");
+            Directory.CreateDirectory(targetExternal);
+            string targetMarker = Path.Combine(targetExternal, "keep.txt");
+            File.WriteAllText(targetMarker, "target");
+            if (TryCreateDirectoryLink(target, targetExternal))
+            {
+                links.Add(target);
+                Assert.Null(PrepareModCacheDirectory(cacheRoot, ActiveProfileHash));
+                Assert.Equal("target", File.ReadAllText(targetMarker));
+                Directory.Delete(target);
+                links.Remove(target);
+            }
+
+            string stale = Path.Combine(cacheRoot, "fedcba9876543210");
+            Directory.CreateDirectory(stale);
+            File.WriteAllText(Path.Combine(stale, "payload.bin"), "stale");
+            string decoy = Path.Combine(cacheRoot, "keep-this-directory");
+            Directory.CreateDirectory(decoy);
+            File.WriteAllText(Path.Combine(decoy, "payload.bin"), "decoy");
+
+            string siblingExternal = Path.Combine(tmp, "sibling-external");
+            Directory.CreateDirectory(siblingExternal);
+            string siblingMarker = Path.Combine(siblingExternal, "keep.txt");
+            File.WriteAllText(siblingMarker, "sibling");
+            string linkedSibling = Path.Combine(cacheRoot, "abcdef0123456789");
+            bool hasLinkedSibling = TryCreateDirectoryLink(linkedSibling, siblingExternal);
+            if (hasLinkedSibling) links.Add(linkedSibling);
+
+            string? prepared = PrepareModCacheDirectory(cacheRoot, ActiveProfileHash);
+            Assert.Equal(Path.GetFullPath(target), prepared);
+            Assert.False(Directory.Exists(stale));
+            Assert.Equal("decoy", File.ReadAllText(Path.Combine(decoy, "payload.bin")));
+            Assert.True(Directory.Exists(target));
+            if (hasLinkedSibling)
+                Assert.Equal("sibling", File.ReadAllText(siblingMarker));
+        }
+        finally
+        {
+            for (int i = links.Count - 1; i >= 0; i--)
+            {
+                try { Directory.Delete(links[i]); } catch (IOException) { }
+            }
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModScriptReaders_RejectBlockNestingBeyondTheProgramBudget()
+    {
+        var opcodes = new int[260];
+        Array.Fill(opcodes, 170);
+        opcodes[256] = 499;
+        opcodes[257] = 499;
+        opcodes[258] = 499;
+        opcodes[259] = 170;
+
+        Assert.Throws<InvalidDataException>(() =>
+            WolfDataLoader.ParseCommonEvents(BuildCommonEventWithSlots(opcodes)));
+        Assert.Throws<InvalidDataException>(() =>
+            WolfDataLoader.ParseMap(BuildMapWithSlots(opcodes), 1005, "NestedMap.mps"));
     }
 
     [Fact]

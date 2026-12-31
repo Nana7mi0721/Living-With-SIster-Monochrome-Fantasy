@@ -98,6 +98,8 @@ public static class WolfDataLoader
     public const int MaxTotalSlotsPerFile = 2_000_000;
     public const int MaxTotalRouteCommandsPerFile = 500_000;
     public const int MaxCommonEvents = 65_536;
+    // Keep aligned with ProgramBinaryCodec.MaxNesting for all slot parsers.
+    private const int MaxProgramNesting = 256;
     private const int MinCommonEventRecordBytes = 475;
 
     private static readonly byte[] CommonMagic = { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C };
@@ -733,6 +735,7 @@ public static class WolfDataLoader
         uint returnValueId = r.ReadU32();
         r.ExpectU8(0x92, "CommonEvent sep5");
 
+        ValidateProgramNesting(slots, $"CommonEvent {eid}");
         Program prog = Program.FromSlots(eid, title, slots);
         prog.ReturnValueId = returnValueId;
         prog.SelfBase = Program.CommonSelfBase;
@@ -847,6 +850,7 @@ public static class WolfDataLoader
                 throw new InvalidDataException($"{fileName}: event {eventId} page {pageIndex} bad footer 0x{footer:X2}.");
         }
 
+        ValidateProgramNesting(slots, $"{fileName}: event {eventId} page {pageIndex}");
         Program prog = Program.FromSlots(eventId, eventName, slots);
         prog.SelfBase = Program.MapSelfBase;
         rawPrograms.Add(prog);
@@ -919,6 +923,40 @@ public static class WolfDataLoader
         };
     }
 
+    private static void ValidateProgramNesting(IReadOnlyList<Slot> slots, string context)
+    {
+        Span<bool> openBlocks = stackalloc bool[MaxProgramNesting];
+        int nesting = 0;
+        for (int pc = 0; pc < slots.Count; pc++)
+        {
+            int opcode = slots[pc].Opcode;
+            if (opcode is 111 or 112 or 102 or 170 or 179)
+            {
+                if (nesting == MaxProgramNesting)
+                {
+                    throw new InvalidDataException(
+                        $"{context} block nesting exceeds {MaxProgramNesting} at pc {pc}.");
+                }
+                openBlocks[nesting++] = opcode is 170 or 179;
+            }
+            else if (opcode is 498 or 499)
+            {
+                bool loop = opcode == 498;
+                int top = -1;
+                for (int i = nesting - 1; i >= 0; i--)
+                {
+                    if (openBlocks[i] == loop)
+                    {
+                        top = i;
+                        break;
+                    }
+                }
+                if (top >= 0)
+                    nesting = top;
+            }
+        }
+    }
+
     private static MoveRouteData ReadMoveRoute(ref BinaryCursor r, ref int totalRouteCommands)
     {
         byte animFreq = r.ReadU8();
@@ -972,18 +1010,57 @@ public static class WolfDataLoader
             return null;
         try
         {
-            Directory.CreateDirectory(cacheRootDir);
-            string target = Path.Combine(cacheRootDir, profileHash);
-            // Prune stale hash directories so cache does not grow unbounded across Mod changes.
-            foreach (string existing in Directory.EnumerateDirectories(cacheRootDir))
+            string root = Path.GetFullPath(cacheRootDir);
+            RegularFileIo.EnsureDirectoryChain(root);
+            Directory.CreateDirectory(root);
+            RegularFileIo.EnsureDirectoryChain(root);
+            string target = Path.Combine(root, profileHash);
+
+            if (File.Exists(target) || Directory.Exists(target) || new DirectoryInfo(target).LinkTarget != null)
             {
-                string name = Path.GetFileName(existing);
-                if (!string.Equals(name, profileHash, StringComparison.OrdinalIgnoreCase))
+                FileAttributes targetAttributes = File.GetAttributes(target);
+                DirectoryInfo targetInfo = new(target);
+                if ((targetAttributes & FileAttributes.ReparsePoint) != 0
+                    || targetInfo.LinkTarget != null
+                    || (targetAttributes & FileAttributes.Directory) == 0)
                 {
-                    try { Directory.Delete(existing, recursive: true); } catch { }
+                    return null;
+                }
+            }
+
+            // Prune stale hash directories so cache does not grow unbounded across Mod changes.
+            foreach (string existing in Directory.EnumerateDirectories(root))
+            {
+                string existingFull = Path.GetFullPath(existing);
+                string? parent = Path.GetDirectoryName(existingFull);
+                if (string.IsNullOrEmpty(parent)
+                    || !AtomicFileIo.PathComparer.Equals(Path.GetFullPath(parent), root))
+                {
+                    continue;
+                }
+
+                string name = Path.GetFileName(existingFull);
+                if (!IsValidHexProfileHash(name)
+                    || string.Equals(name, profileHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                FileAttributes attributes = File.GetAttributes(existingFull);
+                DirectoryInfo existingInfo = new(existingFull);
+                if ((attributes & FileAttributes.ReparsePoint) != 0 || existingInfo.LinkTarget != null)
+                    continue;
+
+                try
+                {
+                    Directory.Delete(existingFull, recursive: true);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
                 }
             }
             Directory.CreateDirectory(target);
+            RegularFileIo.EnsureDirectoryChain(target);
             return target;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
