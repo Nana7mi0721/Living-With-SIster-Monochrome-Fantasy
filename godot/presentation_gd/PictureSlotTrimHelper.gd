@@ -259,6 +259,13 @@ static func is_save_sd_portrait_path(file: String) -> bool:
 	return norm.begins_with("dlc_data/save_sd_")
 
 
+static func is_save_preview_path(file: String) -> bool:
+	var norm := file.strip_edges().replace("\\", "/").to_lower()
+	while norm.begins_with("./") or norm.begins_with("../"):
+		norm = norm.substr(2) if norm.begins_with("./") else norm.substr(3)
+	return norm.begins_with("save/")
+
+
 static func preview_picture_base_size(file: String, kind: int, args: Array, assets: AssetDB) -> Vector2:
 	if (kind != 0 and kind != 1) or file.is_empty() or assets == null or not is_save_sd_portrait_path(file):
 		return Vector2.ZERO
@@ -405,6 +412,11 @@ static func is_slot_hidden_for_trim(node: Control, state: Dictionary) -> bool:
 	if int(pose.get("scale", 100)) == 0 or int(pose.get("scale_y", 100)) == 0:
 		return true
 	return not node.visible
+
+
+func is_unresolved_save_preview(number: int, node: Control) -> bool:
+	return number == SAVE_PREVIEW_CARD_SLOT and node != null \
+		and node.has_meta("texture_rect") and node.get_meta("base_size", Vector2.ZERO) == Vector2.ZERO
 
 
 ## Drop hidden raster textures while preserving _cmds/_states so AssetDB can reclaim GPU/RAM.

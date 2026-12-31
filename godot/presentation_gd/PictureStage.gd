@@ -630,7 +630,7 @@ func _draw_slot(number: int, action: int, file: String, text: String, args: Arra
 
 
 func _is_noop_static_redraw(number: int, prev_cmd: Dictionary, args: Array, anchor: int, animate: Array, flags: Dictionary) -> bool:
-	if _trimmed_texture_slots.has(number) or _animating_slots.has(number) or _dirty_render_slots.has(number):
+	if _trimmed_texture_slots.has(number) or _animating_slots.has(number) or _dirty_render_slots.has(number) or _slot_trim.is_unresolved_save_preview(number, _pictures.get(number, null)):
 		return false
 	if bool(flags.get("relative", false)) or _transition_duration(args) != 0:
 		return false
@@ -962,7 +962,7 @@ func _base_size_for(number: int, cmd: Dictionary = {}) -> Vector2:
 	var holder: Control = _pictures.get(number)
 	if holder != null:
 		var holder_base: Vector2 = holder.get_meta("base_size", holder.size)
-		if holder_base != Vector2.ZERO or not _trimmed_texture_slots.has(number):
+		if holder_base != Vector2.ZERO or _trimmed_texture_slots.has(number) or _slot_trim.is_unresolved_save_preview(number, holder):
 			return holder_base
 	var remembered: Vector2 = _base_sizes.get(number, Vector2.ZERO)
 	if remembered != Vector2.ZERO:
@@ -975,7 +975,7 @@ func _base_size_for(number: int, cmd: Dictionary = {}) -> Vector2:
 	var text := str(cmd.get("text", ""))
 	if not text.is_empty():
 		return _measure_text(text)["size"]
-	return Vector2(420, 140)
+	return Vector2.ZERO if file.is_empty() and text.is_empty() or _PictureSlotTrimHelper.is_save_preview_path(file) else Vector2(420, 140)
 
 
 func _texture_cell_size(texture: Texture2D, columns: int, rows: int, scale: float = 1.0) -> Vector2:
@@ -1163,6 +1163,7 @@ func _track_draw(number: int, file: String, text: String, args: Array, anchor: i
 		base = Vector2(420, 140)
 	args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, base)
 	_base_sizes[number] = base
+	_hit_rect_cache.erase(number)
 	_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)
 	_store_cmd(number, 0, file, text, args, anchor, kind, animate, flags)
 	_sync_system_ui_slot(number)
@@ -1228,7 +1229,7 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		label.text = layout["text"]
 	elif file.is_empty() and text.is_empty() and (_arg(args, 4, 255) == 0 or kind == 2):
 		size = Vector2.ZERO
-	elif file.replace("\\", "/").to_lower().begins_with("save/"):
+	elif _PictureSlotTrimHelper.is_save_preview_path(file):
 		# Save-slot thumbnails absent for empty slots must stay transparent under blend=3.
 		size = Vector2.ZERO
 	else:
@@ -2124,7 +2125,8 @@ func clear_pictures() -> void:
 	_last_frame_hit_match = false
 	_save_arrow_hover_slot = 0
 
-
+func clear_delayed_pictures() -> void:
+	_delay_queue.clear()
 func picture_text(number: int) -> String:
 	if not _cmds.has(number):
 		return ""

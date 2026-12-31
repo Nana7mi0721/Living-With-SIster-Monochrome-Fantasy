@@ -101,6 +101,7 @@ var force_async_thumbnails := false
 var save_slot_prefetch_queue: Array[String] = []
 var _save_slot_texture_keys: Dictionary = {}
 var thumbnail_page := -1
+var _thumbnail_prefetch_epoch := -1
 var _thumbnail_queue: Array[String] = []
 var _thumbnail_keys: Dictionary = {}
 var _preserving_save_load_prefetch := false
@@ -396,13 +397,15 @@ func _dispatch_prefetches(assets: AssetDB, queue: Array[String]) -> void:
 
 func _clear_thumbnail_page() -> void:
 	thumbnail_page = -1
+	_thumbnail_prefetch_epoch = -1
 	_thumbnail_keys.clear()
 	_thumbnail_queue.clear()
 
 
 func sync_save_page_thumbnails(active: bool, assets: AssetDB, session: GameSessionController) -> void:
 	var page := maxi(0, session.GetCommonEventSelf(131, 11)) if active else -1
-	if page != thumbnail_page:
+	var epoch := assets._thumbnail_sync_epoch
+	if page != thumbnail_page or epoch != _thumbnail_prefetch_epoch:
 		if not _thumbnail_keys.is_empty():
 			assets.cancel_texture_prefetches(_thumbnail_keys)
 		_clear_thumbnail_page()
@@ -412,6 +415,7 @@ func sync_save_page_thumbnails(active: bool, assets: AssetDB, session: GameSessi
 		var rows := int(session.GetCommonEventSelf(131, 27))
 		if rows <= 0:
 			rows = 4
+		_thumbnail_prefetch_epoch = epoch
 		var first := page * rows + 1
 		var limit: int = _Scripts.play_overlays.MAX_VISIBLE_SAVE_SLOTS
 		for slot in range(first, mini(first + rows, limit + 1)):

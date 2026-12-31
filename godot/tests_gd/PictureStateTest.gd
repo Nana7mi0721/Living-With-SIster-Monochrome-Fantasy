@@ -887,14 +887,15 @@ func _test_picture_state_snapshot(stage: PictureStage) -> void:
 	stage.draw_picture(6200, 0, "", "clock", [0, 1, 1, 1, 255, 140, 7, 100], 3, 2)
 	stage.track_picture(6201, 0, "", "", [0, 1, 1, 1, 255, 160, 7, 100], 3, 2)
 	stage.track_picture(6202, 0, "", "", [0, 1, 1, 1, 255, 140, 7, 100, 0, 0, 0x02000000, 0, 0, 0, 0, 0], 3, 3)
+	stage.track_picture(6203, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 140, 7, 100], 3, 0)
 	stage.begin_picture_state_snapshot(vm, pointer)
 	var pairs: PackedInt32Array = stage._slot_trim._snapshot_pairs
 	var snapshot := {}
 	for i in range(0, pairs.size(), 2):
 		snapshot[pairs[i]] = pairs[i + 1]
-	check(snapshot == {6200: 2, 6201: 1, 6202: 0}, "Snapshot includes every slot even before deferred rendering")
+	check(snapshot == {6200: 2, 6201: 1, 6202: 0, 6203: 2}, "Snapshot includes every slot even before deferred rendering")
 	check(not stage.has_active_hit_polls() and not stage.had_hit_match(), "Building the snapshot does not poll")
-	for slot in [6200, 6201, 6202, 6203]:
+	for slot in [6200, 6201, 6202]:
 		var expected := int(snapshot[slot] == 2) if snapshot.has(slot) else -1
 		check(stage.picture_state(slot, 8, pointer) == expected, "Snapshot matches live hit for %d" % slot)
 		check(stage.picture_state(slot, 9, pointer) == int(snapshot.has(slot)), "Snapshot matches live existence for %d" % slot)
@@ -913,8 +914,14 @@ func _test_picture_state_snapshot(stage: PictureStage) -> void:
 	check(stage.had_hit_match() and not stage.had_hit_match_this_frame(), "Previous match lasts one more frame")
 	stage.rotate_hit_polls()
 	check(not stage.has_active_hit_polls() and not stage.had_hit_match(), "Polls expire on the next rotation")
+	stage.draw_picture(6200, 1, "", "", [0, 1, 1, 1, 255, 160, 7, 100], 3, 2)
+	stage.track_picture(6203, 1, "", "", [0, 1, 1, 1, 255, 160, 7, 100], 3, 0)
 	stage.begin_picture_state_snapshot(vm, Vector2(140, 7))
-	check(stage._slot_trim._snapshot_pairs[1] == 1, "Pointer on the excluded right edge changes a hit to a miss")
+	check(stage._slot_trim._snapshot_changes[0] == Vector2i(6200, 1)
+		and stage._slot_trim._snapshot_changes[1] == Vector2i(6203, 1),
+		"Snapshot reuse records independent deltas for multiple mutated slots")
+	check(stage._slot_trim._snapshot_pairs[1] == 1 and stage._slot_trim._snapshot_pairs[7] == 1,
+		"Snapshot reuse updates each mutated slot")
 	stage.set_defer_render(false)
 	stage.clear_pictures()
 	stage.begin_picture_state_snapshot(vm, pointer)
@@ -1985,12 +1992,45 @@ func _test_noop_redraw_hit_cache_and_deferred_hidden_restore(stage: PictureStage
 				"kind": 0,
 			}
 		])
+		var hidden_misses := stage.assets.misses
+		var hidden_vm := VmController.new()
+		stage.begin_picture_state_snapshot(hidden_vm, Vector2(100, 100))
+		check(stage.picture_rect(1702) == Rect2() and stage.picture_state(1702, 2) == 0
+			and stage.picture_state(1702, 3) == 0 and stage._slot_trim._snapshot_pairs[1] == 1
+			and stage.assets.misses == hidden_misses,
+			"deferred opacity=0 raster geometry stays zero and snapshot-safe without pixel decode")
+		hidden_vm.free()
 		check(stage.trimmed_texture_count() == 1 and not stage.assets.has_cached("SystemFile/WindowBase.png", "texture"),
 			"restore_pictures defers uncached opacity=0 raster texture decode")
 		stage.draw_picture(1702, 1, "", "", [0, 1, 1, 1, 255, 100, 100, 100, 0], 0, 0)
 		var restored_rect: Rect2 = stage.picture_rect(1702)
 		check(stage.trimmed_texture_count() == 0 and restored_rect.size.x > 0.0 and restored_rect.size.y > 0.0,
 			"deferred hidden restored picture loads real texture and base_size once opacity becomes non-zero")
+	var save_probe_dir := ProjectSettings.globalize_path("user://picture_save_thumbnail_probe")
+	_remove_dir_recursive(save_probe_dir)
+	DirAccess.make_dir_recursive_absolute(save_probe_dir)
+	var save_probe_db := AssetDB.new(save_probe_dir)
+	save_probe_db.set_save_dir(save_probe_dir)
+	var save_probe_stage := PictureStage.new(save_probe_db)
+	add_child(save_probe_stage)
+	var missing_preview := save_probe_stage.draw_picture(12502, 0, "../save/missing.jpg", "",
+		[0, 1, 1, 1, 255, 855, 430, 25], 1, 0)
+	check(missing_preview != null and missing_preview.has_meta("texture_rect")
+		and missing_preview.size == Vector2.ZERO and save_probe_stage.picture_rect(12502).size == Vector2.ZERO,
+		"normalized missing save preview keeps a raster holder and zero geometry")
+	var replacement := Image.create(32, 16, false, Image.FORMAT_RGB8)
+	replacement.fill(Color.GREEN)
+	replacement.save_jpg(save_probe_dir.path_join("missing.jpg"))
+	save_probe_db.invalidate_path("../save/missing.jpg")
+	save_probe_db.prefetch_texture_async("../save/missing.jpg")
+	save_probe_db.drain_prefetch_tasks()
+	save_probe_db.commit_ready_prefetches(2)
+	check(missing_preview.get_meta("texture_rect").texture != null
+		and missing_preview.get_meta("texture_rect").texture == save_probe_db.texture("Save/missing.jpg")
+		and save_probe_stage.picture_rect(12502).size == Vector2(8, 4),
+		"thumbnail_changed refreshes a normalized missing save preview in place")
+	save_probe_stage.free()
+	_remove_dir_recursive(save_probe_dir)
 	stage.clear_pictures()
 
 
@@ -2059,6 +2099,12 @@ func _run_picture_delay_queue_tests() -> void:
 	dq.enqueue(slots_d, 0, "c.png", "", [], 0, 0, [], {}, false, 5)
 	dq.clear()
 	check(dq.is_empty() and dq.size() == 0 and dq.pop_due().is_empty(), "clear removes all pending entries")
+	var stage := PictureStage.new()
+	stage.draw_picture(2200, 0, "", "delayed", [0, 1, 1, 1, 255, 0, 0, 100, 0, 0, 0, 3], 0, 2)
+	check(stage._delay_queue.size() == 1, "PictureStage stores delayed picture commands")
+	stage.clear_delayed_pictures()
+	check(stage._delay_queue.is_empty(), "clear_delayed_pictures removes every queued command")
+	stage.free()
 
 
 func _remove_dir_recursive(path: String) -> void:

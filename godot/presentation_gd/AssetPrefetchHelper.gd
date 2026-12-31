@@ -2,6 +2,8 @@ extends RefCounted
 ## Worker-side source reads and admission checks for speculative texture and audio decodes.
 
 const MAX_LOOKAHEAD_BYTES := 4 * 1024 * 1024
+const MAX_THUMBNAIL_ENCODED_BYTES := 4 * 1024 * 1024
+const MAX_THUMBNAIL_PIXELS := 1 * 1024 * 1024
 
 
 class TextureJob:
@@ -28,13 +30,9 @@ static func defer_save_preview(db: AssetDB, logical: String) -> bool:
 	var key := AssetDB._tex_cache_key(logical)
 	if not key.begins_with("tex:save/") or db._cache.has(key):
 		return false
-	if db._thumbnail_writes.has(key.substr(4)):
-		return true
-	db.prefetch_texture_async(logical)
-	db._prefetch_mutex.lock()
-	var pending := db._inflight_decode.has(key) or db._pending_images.has(key)
-	db._prefetch_mutex.unlock()
-	return pending
+	if not db._thumbnail_writes.has(key.substr(4)):
+		db.prefetch_texture_async(logical)
+	return true
 
 
 static func resolve_thumbnail(save_dir: String, key: String, logical: String) -> String:
@@ -81,13 +79,34 @@ static func _find_save_dir_file_ci(base_save_dir: String, lower_file_name: Strin
 static func _decode_thumbnail(path: String) -> Image:
 	# A save can be replaced or deleted after the main thread resolves it.
 	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null or file.get_length() > MAX_LOOKAHEAD_BYTES:
+	if file == null or file.get_length() > MAX_THUMBNAIL_ENCODED_BYTES:
 		return null
 	var data := file.get_buffer(file.get_length())
 	var dims := _header_size(data)
-	if dims.x <= 0 or dims.y <= 0 or dims.x * dims.y > MAX_LOOKAHEAD_BYTES / 4:
+	if dims.x <= 0 or dims.y <= 0 or dims.x * dims.y > MAX_THUMBNAIL_PIXELS:
 		return null
 	return AssetDB.MediaSniffer.image_from_bytes(data, path.get_extension())
+
+
+static func decode_thumbnail_bounded(path: String) -> Image:
+	return _decode_thumbnail(path)
+
+
+static func decode_save_thumbnail(db: AssetDB, key: String, logical: String) -> Texture2D:
+	if db.is_preload_suspended():
+		return null
+	var path := db.resolve(logical, "texture", true)
+	if path.is_empty():
+		db._record_miss(logical)
+		return null
+	var image := decode_thumbnail_bounded(path)
+	if image == null:
+		db._record_miss(logical)
+		return null
+	var decoded_bytes := db._image_byte_size(image)
+	var tex := ImageTexture.create_from_image(image)
+	db._store(key, tex, decoded_bytes)
+	return tex
 
 
 static func decode_texture(source_kind: String, target_path: String, source_reader: Object, lookahead: bool) -> Image:

@@ -319,6 +319,8 @@ func run_suite() -> bool:
 	if harden_db.has_cached("Save/save1.jpg", "texture") or harden_db.used_bytes >= bytes_before_inv:
 		failures.append("invalidate_path must evict Save/save1.jpg texture and subtract used_bytes")
 	_test_save_thumbnail_prefetch(harden_dir, thumb_dir, failures)
+	_test_bounded_thumbnail_decoding(harden_dir, failures)
+	_test_save_thumbnail_retry_and_epoch(harden_dir, thumb_dir, failures)
 	# Texture and audio caches use disjoint prefixes so the same logical basename never collides.
 	var shared_tex := harden_db.texture("shared")
 	var shared_aud := harden_db.audio("shared")
@@ -964,10 +966,11 @@ func _test_save_thumbnail_prefetch(base: String, directory: String, failures: Ar
 		failures.append("invalidating a pending thumbnail must release its byte charge and prevent upload")
 	var key := AssetDB._tex_cache_key(LOGICAL)
 	var retired := AssetDB._Prefetch.TextureJob.new()
+	retired.started = true
 	db._inflight_decode[key] = retired
 	db.invalidate_path(LOGICAL)
 	if db.has_pending_prefetches():
-		failures.append("in-flight thumbnail must relinquish ownership immediately on invalidation")
+		failures.append("mid-decode thumbnail must relinquish ownership immediately on invalidation")
 	image.fill(Color.BLUE)
 	image.save_jpg(path)
 	db.prefetch_texture_async(LOGICAL)
@@ -975,7 +978,7 @@ func _test_save_thumbnail_prefetch(base: String, directory: String, failures: Ar
 	db.drain_prefetch_tasks()
 	if db.commit_ready_prefetches_budgeted(2, 2000) != 1 or db.texture(LOGICAL) == first \
 			or preview.get_child(0).texture != db.texture(LOGICAL) or db.texture(LOGICAL).get_image().get_pixel(0, 0).b < 0.9:
-		failures.append("a retired worker cannot replace or cancel the new thumbnail")
+		failures.append("a retired mid-decode worker cannot replace or cancel the new thumbnail")
 	db.set_thumbnail_writing(LOGICAL, true)
 	db.prefetch_texture_async(LOGICAL)
 	if db.has_cached(LOGICAL) or db.has_pending_prefetches() or db.has_texture_candidate(LOGICAL):
@@ -1005,6 +1008,84 @@ func _test_save_thumbnail_prefetch(base: String, directory: String, failures: Ar
 	flow.sync_save_page_thumbnails(false, db, session)
 	if db.has_pending_prefetches() or db._pending_prefetch_bytes() != 0:
 		failures.append("leaving the save screen must release unconsumed thumbnail decodes")
+	session.free()
+
+
+func _test_bounded_thumbnail_decoding(base: String, failures: Array[String]) -> void:
+	var directory := base.path_join("bounded_save_thumbs")
+	DirAccess.make_dir_recursive_absolute(directory)
+	var encoded_path := directory.path_join("encoded_limit.jpg")
+	var encoded_file := FileAccess.open(encoded_path, FileAccess.WRITE)
+	if encoded_file != null:
+		var oversized := PackedByteArray()
+		oversized.resize(AssetDB._Prefetch.MAX_THUMBNAIL_ENCODED_BYTES + 1)
+		encoded_file.store_buffer(oversized)
+		encoded_file.close()
+	var encoded_db := AssetDB.new(base)
+	encoded_db.set_save_dir(directory)
+	encoded_db.prefetch_texture_async("../save/encoded_limit.jpg")
+	encoded_db.drain_prefetch_tasks()
+	if encoded_db.has_pending_prefetches() or encoded_db.texture("../save/encoded_limit.jpg") != null:
+		failures.append("save thumbnail worker and direct decode must reject encoded bytes over the cap")
+
+	var pixel_path := directory.path_join("pixel_limit.jpg")
+	var large_image := Image.create(1025, 1024, false, Image.FORMAT_RGB8)
+	large_image.fill(Color.WHITE)
+	large_image.save_jpg(pixel_path)
+	var pixel_db := AssetDB.new(base)
+	pixel_db.set_save_dir(directory)
+	pixel_db.prefetch_texture_async("Save/pixel_limit.jpg")
+	pixel_db.drain_prefetch_tasks()
+	if pixel_db.has_pending_prefetches() or pixel_db.texture("Save/pixel_limit.jpg") != null:
+		failures.append("save thumbnail worker and direct decode must reject pixels over the cap")
+	DirAccess.remove_absolute(encoded_path)
+	DirAccess.remove_absolute(pixel_path)
+	DirAccess.remove_absolute(directory)
+
+
+func _test_save_thumbnail_retry_and_epoch(base: String, directory: String, failures: Array[String]) -> void:
+	var db := AssetDB.new(base)
+	db.set_save_dir(directory)
+	var session := GameSessionController.new()
+	var flow := GameImportAndSaveFlowHelper.new()
+	for i in 4:
+		db._inflight_decode["tex:busy_%d" % i] = AssetDB._Prefetch.TextureJob.new()
+	flow.sync_save_page_thumbnails(true, db, session)
+	if flow._thumbnail_queue.size() != 4:
+		failures.append("save thumbnail queue must retain visible rows while all workers are busy")
+	db._inflight_decode.clear()
+	flow.sync_save_page_thumbnails(true, db, session)
+	db.drain_prefetch_tasks()
+	if flow._thumbnail_queue.size() != 0:
+		failures.append("save thumbnail queue must retry after worker capacity returns")
+
+	db._now_msec_override = 0
+	db.on_low_memory()
+	var suspended_epoch := db._thumbnail_sync_epoch
+	flow.sync_save_page_thumbnails(true, db, session)
+	if db._thumbnail_sync_epoch != suspended_epoch or flow._thumbnail_prefetch_epoch != suspended_epoch \
+			or flow._thumbnail_queue.size() != 4:
+		failures.append("save page must rebuild its visible queue while preloading is suspended")
+	db.clear_preload_suspension()
+	flow.sync_save_page_thumbnails(true, db, session)
+	db.drain_prefetch_tasks()
+
+	var pause_epoch := db._thumbnail_sync_epoch
+	db.on_app_paused()
+	flow.sync_save_page_thumbnails(true, db, session)
+	if db._thumbnail_sync_epoch <= pause_epoch or flow._thumbnail_prefetch_epoch != db._thumbnail_sync_epoch:
+		failures.append("save page must recover its queue after app pause without a page change")
+	db.drain_prefetch_tasks()
+
+	var import_epoch := db._thumbnail_sync_epoch
+	var shared_before_import := db._prefetch_epoch
+	db.invalidate_path("Save/save1.jpg")
+	flow.sync_save_page_thumbnails(true, db, session)
+	if db._thumbnail_sync_epoch <= import_epoch or flow._thumbnail_prefetch_epoch != db._thumbnail_sync_epoch \
+			or db._prefetch_epoch != shared_before_import:
+		failures.append("save thumbnail invalidation must advance thumbnail epoch without cancelling unrelated prefetches")
+	flow.sync_save_page_thumbnails(false, db, session)
+	db.drain_prefetch_tasks()
 	session.free()
 
 

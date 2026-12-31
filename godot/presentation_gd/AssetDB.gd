@@ -298,6 +298,7 @@ var _injected_media_pak_path := ""
 var _owns_media_pak := false
 var _prefetch_mutex := Mutex.new()
 var _prefetch_epoch: int = 0
+var _thumbnail_sync_epoch: int = 0
 var _prefetch_key_epochs: Dictionary = {}   # texture cache key -> invalidation counter
 var _prefetch_key_epoch_counter: int = 0
 var _prefetch_live_used_bytes: int = 0
@@ -833,6 +834,8 @@ func texture(logical: String) -> Texture2D:
 		return _commit_prefetched_texture(key, prefetched, logical)
 	misses += 1
 	var norm_log := _norm_key(logical)
+	if norm_log.begins_with("save/"):
+		return _Prefetch.decode_save_thumbnail(self, key, logical)
 	var tex_fault_key := "texture:" + norm_log
 	if mod_vfs != null and is_instance_valid(mod_vfs) and not norm_log.begins_with("save/") and not _faulted_mod_assets.has(tex_fault_key):
 		_sync_mod_vfs_cache_state()
@@ -896,7 +899,6 @@ func texture(logical: String) -> Texture2D:
 	_store(key, tex, decoded_bytes)
 	_emit_large_texture_if_needed(logical, image, decoded_bytes)
 	return tex
-
 
 func _commit_prefetched_texture(key: String, entry: Dictionary, logical: String) -> Texture2D:
 	var image: Image = entry["image"]
@@ -1729,6 +1731,7 @@ func _clear_pending_prefetch() -> int:
 	_reap_completed_prefetch_tasks()
 	_prefetch_mutex.lock()
 	_prefetch_epoch += 1
+	_thumbnail_sync_epoch += 1
 	var dropped := _pending_images.size() + _pending_audio.size()
 	_pending_images.clear()
 	_pending_audio.clear()
@@ -1876,6 +1879,8 @@ func invalidate(logical: String) -> void:
 	var tex_key := _tex_cache_key(logical)
 	var aud_key := _audio_cache_key(logical)
 	_prefetch_mutex.lock()
+	if tex_key.begins_with("tex:save/"):
+		_thumbnail_sync_epoch += 1
 	# Only the invalidated keys are retired: bumping the shared epoch here would
 	# discard every unrelated prefetch that is still decoding.
 	_prefetch_key_epoch_counter += 1
