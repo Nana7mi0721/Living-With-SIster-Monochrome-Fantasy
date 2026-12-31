@@ -17,6 +17,9 @@ public partial class VmController : Node, IHost, IVmSession
     public delegate void PictureRequestedEventHandler(int number, int action, string file, string text, int[] args);
 
     [Signal]
+    public delegate void DelayedPicturesClearedEventHandler();
+
+    [Signal]
     public delegate void SoundRequestedEventHandler(int channel, int action, string file, int volume, int frames);
 
     [Signal]
@@ -730,10 +733,6 @@ public partial class VmController : Node, IHost, IVmSession
         Vm.StopAll();
         ResetDialogueState();
         ClearBridgedPictures();
-        _pictures.Clear();
-        _delayedPictures.Clear();
-        _pictureQueue.Clear();
-        _pictureQueueCompactThreshold = MaxPictureQueueSize;
         _reservedEvents.Clear();
     }
     public void ResetDiagnostics() => Vm.ResetDiagnostics();
@@ -765,10 +764,6 @@ public partial class VmController : Node, IHost, IVmSession
         _messageDismissed = true;
         _currentChoices = Array.Empty<string>();
         ClearBridgedPictures();
-        _pictures.Clear();
-        _delayedPictures.Clear();
-        _pictureQueue.Clear();
-        _pictureQueueCompactThreshold = MaxPictureQueueSize;
         _pictureStateCacheHasPointer = false;
         Vm.ReturnToTitleRequested = false;
         Vm.EndGameRequested = false;

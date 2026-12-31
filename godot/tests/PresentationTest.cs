@@ -154,6 +154,7 @@ public partial class PresentationTest : Node
             TestStaticPictureBridge();
             TestPictureInvalidation();
             TestMultiSlotHudInvalidation();
+            TestRestoredPictureQueue();
             TestPictureStateSnapshot();
             RunPacingVfsAndRedactionRegressions();
 
@@ -594,6 +595,103 @@ public partial class PresentationTest : Node
         vm.QueueFree();
     }
 
+    private void TestRestoredPictureQueue()
+    {
+        var vm = new VmController();
+        AddChild(vm);
+        var saved = new SavedPicture
+        {
+            Number = 6000, Kind = 2, Anchor = 1, Text = "restored",
+            Args = [8, 1, 1, 1, 255, 30, 40, 100, 0, 0, 0, 4, 0, 100, 100, 100, 80],
+            Animate = [4, 0, 2], Flags = new() { ["scale_mode"] = 3, ["blend"] = 2 },
+        };
+        vm.RestoreBridgedPicture(saved);
+        vm.Picture(HudPicture(6300, PictureAction.Erase, span: true, args: [0, 2, 0, 5900]));
+        DrainPictureCount(vm);
+        var hud = HudPicture();
+        vm.Picture(hud);
+        vm.Picture(hud);
+        Check(DrainPictureCount(vm) == 2, "A wide delayed erase must keep the restored interior slot uncached");
+        vm.StepFrames(3);
+        vm.Picture(hud);
+        vm.Picture(hud);
+        Check(DrainPictureCount(vm) == 1, "The HUD must become cacheable again after the delayed erase fires");
+
+        vm.Picture(HudPicture(6002));
+        vm.Picture(HudPicture(6002, PictureAction.Erase, args: [0, 8]));
+        vm.ClearBridgedPictures();
+        Check(!vm.HasQueuedPictures(), "A replacement snapshot must discard commands from the old scene");
+        vm.RestoreBridgedPicture(saved);
+        vm.Picture(HudPicture(6001));
+        var move = HudPicture(6001, PictureAction.Move, file: "", args: [0, 1, 1, 1, 255, 12, 14, 100]);
+        for (int i = 1; i < 4096; i++) vm.Picture(move);
+        using var batch = vm.TakePicturesPacked();
+        int[] meta = batch["meta"].AsInt32Array();
+        Check(batch["count"].AsInt32() == 3 && meta[0] == int.MinValue && meta[1] == (int)PictureAction.Erase
+            && meta.AsSpan(7, 7).SequenceEqual([6000, (int)PictureAction.Draw, 1, 2, 3, 2, 0])
+            && meta[14] == 6001, "Queue rebuild must replay the restored and drawn slots after the full-stage erase");
+        int[] args = batch["args_flat"].AsInt32Array();
+        Check(batch["texts"].AsStringArray()[1] == "restored"
+            && args.AsSpan(4, saved.Args.Count).SequenceEqual([0, 1, 1, 1, 255, 30, 40, 100, 0, 0, 0, 0, 0, 100, 100, 100, 80])
+            && batch["anim_flat"].AsInt32Array().AsSpan().SequenceEqual([0, 0, 2]),
+            "Replaying a restored slot must preserve its payload without starting another transition or delay");
+        Check(saved.Args[0] == 8 && saved.Args[11] == 4 && saved.Animate[0] == 4,
+            "Restoring pictures must not mutate the save");
+        vm.QueueFree();
+    }
+
+    public void QueueHudDraw(VmController vm) => vm.Picture(HudPicture(file: "", text: "HUD", kind: 2));
+
+    public void QueueHudErase(VmController vm) => vm.Picture(HudPicture(action: PictureAction.Erase, args: [0, 2]));
+
+    public void QueueHudHitPoll(VmController vm) =>
+        vm.Vm.CreateInstance(Program.FromSlots(95004, "HUD hit",
+            [Slot.Command(124, [1_600_090, 0x4000, 6000, 8]), Slot.Command(172)]),
+            selfPolicy: SelfBankPolicy.Ephemeral);
+
+    public bool VerifyColdMapWarmup(int mapId, Callable requestPreview, int slot)
+    {
+        string path = Path.Combine(AppPaths.GameDataDir(), "programs.json");
+        ProgramLoader.ClearCache();
+        var index = ProgramLoader.LoadBootIndex(path);
+        if (index != null)
+        {
+            if (index.LoadedMapCount != 0) return false;
+            requestPreview.Call(slot);
+            return SpinWait.SpinUntil(() => index.LoadedMapCount > 0, 5000)
+                && ProgramLoader.LoadMap(path, "", mapId)?.Id == mapId && index.LoadedMapCount == 1;
+        }
+
+        // JSON maps publish their hydrated events independently of the deferred boot artifact.
+        int publications = 0;
+        ProgramLoader.BeforeArtifactPublish = _ => Interlocked.Increment(ref publications);
+        try
+        {
+            requestPreview.Call(slot);
+            return SpinWait.SpinUntil(() => Volatile.Read(ref publications) > 0, 5000)
+                && ProgramLoader.LoadMap(path, "", mapId)?.Id == mapId && publications == 1;
+        }
+        finally
+        {
+            ProgramLoader.BeforeArtifactPublish = null;
+        }
+    }
+
+    public int[] ProbeThumbnailDeletion(VmController vm, string path)
+    {
+        static Slot Query(int index, int field) => Slot.Command(124, [1_600_090 + index, 0x4000, 12502, field]);
+        var program = Program.FromSlots(95003, "Save preview geometry",
+        [
+            Query(0, 8), Query(1, 2), Query(2, 3),
+            Slot.Command(1000, [3 << 16], [path]),
+            Query(3, 8), Query(4, 2), Query(5, 3), Query(6, 9), Slot.Command(172),
+        ]);
+        var instance = vm.Vm.CreateInstance(program, selfPolicy: SelfBankPolicy.Ephemeral)!;
+        for (int i = 0; i < 7; i++) instance.Self.Set(690 + i, -1);
+        vm.StepFrame();
+        return Enumerable.Range(690, 7).Select(instance.Self.Get).ToArray();
+    }
+
     private void TestPictureStateSnapshot()
     {
         using var script = new GDScript
@@ -603,7 +701,10 @@ public partial class PresentationTest : Node
                 var callbacks := 0
                 func setup(controller: VmController):
                     vm = controller
-                    stage = PictureStage.new()
+                    assets = AssetDB.new()
+                    assets.thumbnail_changed.connect(Callable(vm, "InvalidateBridgedPictureCache").unbind(2))
+                    stage = PictureStage.new(assets)
+                    vm.connect("DelayedPicturesCleared", stage.clear_delayed_pictures)
                     add_child(stage)
                     _vm_has_queued_pic_queries = true
                     _use_packed_pictures = true
@@ -612,6 +713,10 @@ public partial class PresentationTest : Node
                 func query(number: int, field: int, pointer: Vector2) -> Variant:
                     callbacks += 1
                     return _picture_state(number, field, pointer)
+                func show_preview(path: String):
+                    var image := Image.create(32, 16, false, Image.FORMAT_RGB8)
+                    assets._store(AssetDB._tex_cache_key(path), ImageTexture.create_from_image(image), 1536)
+                    stage.draw_picture(12502, 0, path, "", [0, 1, 1, 1, 255, 0, 0, 100], 0, 0)
                 func alternate_pointer(count: int):
                     for i in count:
                         stage.begin_picture_state_snapshot(vm, Vector2(0.5 if i % 2 else 1.0, 4.5))
@@ -630,15 +735,22 @@ public partial class PresentationTest : Node
         root.Call("_flush_pending_pictures");
         var pointer = new Vector2(0.5f, 4.5f);
         int Calls() => root.Get("callbacks").AsInt32();
+        Godot.Collections.Array<int> polls = new();
         void Step(Action probe, bool snapshot = true)
         {
             root.Set("callbacks", 0);
+            stage.Call("rotate_hit_polls");
             if (snapshot) stage.Call("begin_picture_state_snapshot", vm, pointer);
             vm.BeginFrameInputWithKeyStatePacked(pointer.X, pointer.Y, false, false, false, 0, -1, 0, false, false, false);
             vm.Vm.StepHook = (_, _) => probe();
             vm.Vm.CreateInstance(95002);
             vm.StepFrame();
             vm.Vm.StepHook = null;
+            if (vm.HasSnapshotPolledHits())
+            {
+                polls = vm.TakeSnapshotPolledSlots();
+                stage.Call("merge_picture_state_polls", polls, vm.SnapshotHitMatched());
+            }
         }
 
         int[] fields = [0, 1, 2, 3, 4, 5, 10];
@@ -670,13 +782,17 @@ public partial class PresentationTest : Node
             QueryGeometry();
         });
         Check(baseline == 22 && Calls() == 7, $"Mixed query callbacks went from {baseline} to {Calls()}");
-        var polls = vm.TakeSnapshotPolledSlots();
         Check(polls.Count == 2 && polls.Contains(6000) && polls.Contains(6001) && vm.SnapshotHitMatched(),
             "Only distinct visible hit queries must reach the stage");
+        var merged = stage.Get("_polled_hit_slots").AsGodotDictionary();
+        Check(merged.Count == 2 && merged.ContainsKey(6000) && merged.ContainsKey(6001)
+            && stage.Call("had_hit_match_this_frame").AsBool(), "Snapshot hit and miss polls must reach the stage together");
         Check(!vm.HasSnapshotPolledHits() && vm.TakeSnapshotPolledSlots().Count == 0, "Poll drain is single use");
         Check(vm.PictureState(6000, 8) == 1 && Calls() == 8, "Out-of-step queries must always use the provider");
         Step(() =>
         {
+            Check(stage.Get("_last_polled_hit_slots").AsGodotDictionary().Count == 2
+                && !stage.Call("had_hit_match_this_frame").AsBool(), "The next frame must rotate the merged hits");
             vm.Picture(hud);
             Check(!vm.HasQueuedPictures() && vm.PictureState(6000, 8) == 1 && Calls() == 0,
                 "A suppressed static HUD redraw must leave its snapshot clean");
@@ -693,6 +809,9 @@ public partial class PresentationTest : Node
             Mutate(HudPicture(6003, PictureAction.Move, file: "", args: [0, 1, 1, 1, 255, 30, 40, 100]), 0, 1);
             Mutate(HudPicture(6003, PictureAction.Erase, args: [0]), -1, 0);
         });
+        merged = stage.Get("_polled_hit_slots").AsGodotDictionary();
+        Check(merged.ContainsKey(6000) && merged.ContainsKey(6003) && stage.Call("had_hit_match_this_frame").AsBool(),
+            "Live and snapshot polls must both survive the end-of-step merge");
         vm.Picture(HudPicture(6004, file: "", text: "pending", kind: 2));
         Step(() => Check(vm.PictureState(6000, 9) == 1 && vm.PictureState(6004, 8) == 1
             && Calls() == 1 && !vm.HasQueuedPictures(), "A command pending at frame start must bypass only its slot"));
@@ -723,6 +842,7 @@ public partial class PresentationTest : Node
         pointer.X = 1;
         Step(() => Check(vm.PictureState(6000, 8) == 0 && Calls() == 0 && vm.HasSnapshotPolledHits()
             && !vm.SnapshotHitMatched(), "Crossing the right edge must update the snapshot without a live call"));
+        Check(!stage.Call("had_hit_match_this_frame").AsBool(), "A miss alone must not set the stage hit flag");
         pointer.X = 0.5f;
         Step(() => Check(vm.PictureState(6000, 8) == 1 && Calls() == 0 && vm.SnapshotHitMatched(),
             "Crossing back must restore the snapshot hit"));
@@ -749,6 +869,35 @@ public partial class PresentationTest : Node
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Check(allocated == 0 && Calls() == 0, $"Snapshot polling allocated {allocated} managed bytes or called the provider");
         });
+        QueueHudErase(vm);
+        root.Call("_flush_pending_pictures");
+        Check(stage.Get("_pending_pictures").AsGodotArray().Count == 1, "The stage must receive the delayed HUD erase");
+        vm.StopAll();
+        Check(stage.Get("_pending_pictures").AsGodotArray().Count == 0 && stage.Call("picture_text", 6000).AsString() == "HUD",
+            "StopAll must synchronously cancel delayed actions and retain the visible HUD");
+        QueueHudDraw(vm);
+        Check(vm.HasQueuedPictureForSlot(6000), "The first HUD draw after StopAll must cross the bridge");
+        root.Call("_flush_pending_pictures");
+        for (int i = 0; i < 3; i++)
+        {
+            vm.StepFrame();
+            stage.Call("tick");
+        }
+        QueueHudDraw(vm);
+        Check(!vm.HasQueuedPictures() && stage.Call("picture_text", 6000).AsString() == "HUD",
+            "A repeated HUD draw can be suppressed only while the stage still shows it");
+
+        const string preview = "Save/save99.jpg";
+        root.Call("show_preview", preview);
+        vm.ProFeatureRequested += (kind, _, path) =>
+        {
+            if (kind == 3) root.Get("assets").AsGodotObject().Call("invalidate_path", path);
+        };
+        stage.Call("begin_picture_state_snapshot", vm, pointer);
+        root.Set("callbacks", 0);
+        var answers = ProbeThumbnailDeletion(vm, preview);
+        Check(answers.AsSpan().SequenceEqual([1, 32, 16, 0, 0, 0, 1]) && Calls() == 6,
+            $"Deleting the preview must refresh the hit snapshot and cached dimensions in one step ({string.Join(",", answers)})");
         root.Free();
         vm.QueueFree();
     }
@@ -1801,12 +1950,17 @@ public partial class PresentationTest : Node
             }
 
             // 2. TerrainBridge LoadForMap / LoadMapFromTiles must catch & not throw on bad files.
-            using (var terrain = new TerrainBridge())
+            var terrain = new TerrainBridge();
+            try
             {
                 Check(!terrain.LoadForMap(1, Path.Combine(winUserPrefix, "programs.json")),
                     "TerrainBridge.LoadForMap on missing path must return false cleanly");
                 Check(!terrain.LoadMapFromTiles(1, Path.Combine(winUserPrefix, "map_tiles.json"), ""),
                     "TerrainBridge.LoadMapFromTiles on missing path must return false cleanly");
+            }
+            finally
+            {
+                terrain.Free();
             }
 
             // 3. ModVfsBridge error redaction across InspectZipForMod / ImportModZip / GetMountErrors.

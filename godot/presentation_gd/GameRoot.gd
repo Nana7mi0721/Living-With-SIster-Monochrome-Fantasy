@@ -476,6 +476,7 @@ func _start_game(staged: bool = false) -> void:
 	_apply_windows_window_icons()
 
 	vm.connect("SoundRequested", _on_sound)
+	vm.connect("DelayedPicturesCleared", stage.clear_delayed_pictures)
 	vm.connect("MessageOptionsChanged", _on_message_options_changed)
 	vm.connect("SpeakerChanged", _on_speaker_changed)
 	vm.connect("MessageRequested", func(text: String, face: int) -> void: session.ShowMessage(text, face))

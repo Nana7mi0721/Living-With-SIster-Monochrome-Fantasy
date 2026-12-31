@@ -414,6 +414,10 @@ func _build_save_transfer() -> void:
 	mods_hub_btn.pressed.connect(func() -> void:
 		var in_gp := _is_transfer_session_in_gameplay()
 		close_save_transfer()
+		var host := get_parent()
+		if host != null and host.has_method("open_mod_manager"):
+			host.call("open_mod_manager")
+			return
 		Callable(self, "open_mod_manager").call(
 			_mods_dir,
 			_mods_bridge,

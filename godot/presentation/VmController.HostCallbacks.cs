@@ -189,14 +189,12 @@ public partial class VmController
     public void Teleport(int target, int map, int x, int y, int options)
     {
         InvalidateBridgedPictureCache();
-        InvalidatePictureStateCache();
         EmitSignal(SignalName.TeleportRequested, target, map, x, y, options);
     }
 
     public void Transition(int kind, int flags)
     {
         InvalidateBridgedPictureCache();
-        InvalidatePictureStateCache();
         EmitSignal(SignalName.TransitionRequested, kind, flags);
     }
 
@@ -211,7 +209,6 @@ public partial class VmController
     public void ChangeColor(int color, int frames)
     {
         InvalidateBridgedPictureCache();
-        InvalidatePictureStateCache();
         EmitSignal(SignalName.ColorChangeRequested, color, frames);
     }
 

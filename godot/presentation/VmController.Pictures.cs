@@ -69,8 +69,11 @@ public partial class VmController
     private readonly record struct BridgedPicture(PictureCmd? StaticCommand, bool HasEffect);
     private readonly Dictionary<int, BridgedPicture> _bridgedPictures = new();
 
-    public void InvalidateBridgedPictureCache() =>
+    public void InvalidateBridgedPictureCache()
+    {
         InvalidateBridgedRange(int.MinValue, int.MaxValue);
+        InvalidatePictureStateCache();
+    }
 
     public void InvalidateBridgedPictureSlot(int slot)
     {
@@ -80,14 +83,39 @@ public partial class VmController
 
     internal void ClearBridgedPictures()
     {
+        _pictures.Clear();
+        _delayedPictures.Clear();
+        _pictureQueue.Clear();
+        _pictureQueueCompactThreshold = MaxPictureQueueSize;
         _bridgedPictures.Clear();
         InvalidatePictureStateCache();
         ResetSnapshotPolls();
+        // Map changes retain visible stage slots but cancel pending actions before the next draw.
+        EmitSignal(SignalName.DelayedPicturesCleared);
     }
 
     internal void RestoreBridgedPicture(SavedPicture picture)
     {
         InvalidatePictureStateCache();
+        // A saved slot is an immediate, absolute draw, even when its source command had a delay.
+        int[] args = picture.Args.ToArray();
+        if (args.Length > 0) args[0] = 0;
+        if (args.Length > 11) args[11] = 0;
+        int[] animate = picture.Animate?.ToArray() ?? [];
+        if (animate.Length > 0) animate[0] = 0;
+        _pictures[picture.Number] = new PictureCmd
+        {
+            Number = picture.Number,
+            Action = PictureAction.Draw,
+            File = picture.File,
+            Text = picture.Text,
+            Kind = (byte)picture.Kind,
+            Anchor = (byte)picture.Anchor,
+            Args = args,
+            Animate = animate,
+            ScaleMode = (byte)(picture.Flags?.GetValueOrDefault("scale_mode") ?? 0),
+            BlendMode = (byte)(picture.Flags?.GetValueOrDefault("blend") ?? 0),
+        };
         _bridgedPictures[picture.Number] = new(null, picture.Effects290.HasValue || picture.RollbackEffects290 != null);
     }
 

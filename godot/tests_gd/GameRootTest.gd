@@ -6,6 +6,7 @@ extends Node
 const SIGNALS := ["SoundRequested", "MessageRequested", "MessageClosed",
 	"ChoicesRequested", "TeleportRequested", "TransitionRequested", "EffectRequested"]
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
+const _PresentationProbe := preload("res://tests/PresentationTest.cs")
 
 
 class MockTransitionVmProbe:
@@ -68,6 +69,7 @@ func _ready() -> void:
 		failures.append("GameRoot.gd did not load")
 	else:
 		_test_lazy_title_helpers(script, failures)
+		_test_map_picture_cancellation(script, failures)
 		await _test_title_heap_compaction(script, failures)
 		var root = script.new()
 		add_child(root)
@@ -169,6 +171,7 @@ func _ready() -> void:
 		root._on_pro_feature(3, 0, "Save/" + thumb_name)
 		if FileAccess.file_exists(thumb_path):
 			failures.append("ProFeature kind 3 must delete the save thumbnail")
+		_test_preview_deletion(root, "Save/" + thumb_name, failures)
 		var mixed_thumb_lower: String = root.session.SaveDirectory.path_join("save98.jpg")
 		DirAccess.remove_absolute(mixed_thumb_lower)
 		root._on_pro_feature(0, 0, "Save/Save98.JPG")
@@ -3761,6 +3764,7 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		root.mod_vfs = esc_bridge
 		if root._compute_drawer_tab_context(false) != "title":
 			failures.append("mounted Mod on title dialog (choice closed) must keep drawer_tab_ctx='title'")
+		_test_transfer_mod_manager(root, esc_mods_dir, failures)
 		# PC script Mod startup toast surfaces Shift+F8 hint without blocking.
 		root._script_mod_hint_toast_shown = false
 		root._safe_boot_triggered = false
@@ -5457,7 +5461,114 @@ func _test_mobile_viewport_coordinates(script: GDScript, failures: Array[String]
 	win.free()
 
 
+func _test_transfer_mod_manager(root: Variant, mods_dir: String, failures: Array[String]) -> void:
+	var previous := OS.get_environment("LWSMF_MODS_DIR")
+	OS.set_environment("LWSMF_MODS_DIR", mods_dir)
+	var bridge: Object = root.mod_vfs
+	var profile: String = bridge.ScriptProfileHash
+	if root.overlays._mods_bridge != null or profile.is_empty():
+		failures.append("first transfer visit must start with a mounted script profile and an unopened Mod Manager")
+	root.open_save_transfer()
+	var button: Button
+	for child in root.overlays._transfer_main_view.find_children("*", "Button", true, false):
+		if child.text == "Mod 管理":
+			button = child
+			break
+	if button == null or not root.overlays.save_transfer_open():
+		failures.append("Save Transfer must offer the Mod Manager button")
+	else:
+		button.pressed.emit()
+		if root.overlays.save_transfer_open() or not root.overlays.mod_manager_open():
+			failures.append("the Mod Manager button must switch away from Save Transfer")
+		if root.overlays._mods_bridge != bridge or bridge.MountedModCount != 1 \
+				or not root.overlays._mods_summary_label.text.contains(profile):
+			failures.append("the first Mod Manager visit from Save Transfer must show the live mounted profile")
+	root.overlays.close_non_fault_modals()
+	OS.set_environment("LWSMF_MODS_DIR", previous)
+
+
+func _test_preview_deletion(root: Variant, path: String, failures: Array[String]) -> void:
+	root._on_pro_feature(0, 0, path)
+	if root.assets.texture(path) == null:
+		failures.append("the preview must finish decoding before the deletion probe")
+	root.stage.draw_picture(12502, 0, path, "", [0, 1, 1, 1, 255, 855, 430, 25], 1, 0)
+	var pointer := Vector2(855, 474)
+	root.stage.begin_picture_state_snapshot(root.vm, pointer)
+	root.vm.SetPointer(pointer.x, pointer.y)
+	var probe := _PresentationProbe.new()
+	var answers: PackedInt32Array = probe.ProbeThumbnailDeletion(root.vm, path)
+	probe.free()
+	if answers != PackedInt32Array([1, 256, 144, 0, 0, 0, 1]) or root.stage.picture_rect(12502).has_area():
+		failures.append("thumbnail deletion must clear the same-step hit and dimensions but retain slot 12502 (got %s)" % str(answers))
+	if FileAccess.file_exists(root.session.SaveDirectory.path_join(path.get_file())):
+		failures.append("opcode 1000 must delete the probed preview file")
+	root.stage.draw_picture(12502, 2, "", "", [0])
+
+
+func _test_map_picture_cancellation(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	var probe := _PresentationProbe.new()
+	probe.QueueHudDraw(root.vm)
+	probe.QueueHudErase(root.vm)
+	root._flush_pending_pictures()
+	if root.stage._pending_pictures.size() != 1 or root.stage.picture_text(6000) != "HUD":
+		failures.append("the HUD and its delayed erase must both reach the stage before teleport")
+	root.session.QueueTeleport(0, 1, 5, 5, 0)
+	root.advance_frame()
+	if root.session.MapId != 1005 or not root.stage._pending_pictures.is_empty() or root.stage.picture_text(6000) != "HUD":
+		failures.append("an ordinary map change must cancel the erase and retain the HUD")
+	probe.QueueHudDraw(root.vm)
+	if not root.vm.HasQueuedPictureForSlot(6000):
+		failures.append("the first post-teleport HUD draw must reach the stage")
+	root._flush_pending_pictures()
+	for tick in 3:
+		root.advance_frame()
+	probe.QueueHudDraw(root.vm)
+	if root.vm.HasQueuedPictureForSlot(6000) or root.stage.picture_text(6000) != "HUD":
+		failures.append("deduplicated HUD draws must stay visible beyond the cancelled erase deadline")
+	root.router.mouse_seen = true
+	root.router.hover_position = Vector2(0.5, 4.5)
+	probe.QueueHudHitPoll(root.vm)
+	root.advance_frame()
+	if not root.vm.SnapshotHitMatched() or root.vm.HasSnapshotPolledHits() \
+			or not root.stage._polled_hit_slots.has(6000) or not root.stage.had_hit_match_this_frame():
+		failures.append("advance_frame must merge the VM snapshot hit into the stage in the same frame")
+	probe.free()
+	root.free()
+
+
+func _static_script_dependencies(script: Script, seen: Dictionary) -> void:
+	if seen.has(script.resource_path):
+		return
+	seen[script.resource_path] = true
+	if script.get_base_script() != null:
+		_static_script_dependencies(script.get_base_script(), seen)
+	for value in script.get_script_constant_map().values():
+		if value is Script:
+			_static_script_dependencies(value, seen)
+
+
 func _test_lazy_title_helpers(script: GDScript, failures: Array[String]) -> void:
+	var dependencies := {}
+	_static_script_dependencies(script, dependencies)
+	var deferred := preload("res://presentation_gd/DeferredScripts.gd")
+	if not dependencies.has(deferred.resource_path):
+		failures.append("GameRoot must reference the deferred script registry")
+	if deferred.source_code.contains("preload("):
+		failures.append("the deferred script registry must not preload feature scripts")
+	for feature in ["SetupWizard", "MobileDataBootstrap", "PlayOverlays", "CrashFlightRecorder",
+			"GamepadCursorOverlay", "GameSafeBootAndModHelper", "GameSaveUiHitHelper",
+			"GameDiagnosticsHelper", "GameImportAndSaveFlowHelper", "SaveTransferArchive",
+			"LanTransferPanelHelper", "NativeFilePickerHelper", "QrCodeGenerator"]:
+		var path := "res://presentation_gd/%s.gd" % feature
+		if not deferred.source_code.contains(path) or dependencies.has(path):
+			failures.append("%s must load through DeferredScripts outside the static GameRoot graph" % feature)
+	for feature in ["WindowIcons", "WindowsFramePacing", "ImportStagingQueue", "IosFilePickerBridge",
+			"ModVfsBridge", "LanSaveUploadServer", "LanPeerDiscovery", "LanPeerClient"]:
+		var path := "res://presentation/%s.cs" % feature
+		if not deferred.source_code.contains(path) or dependencies.has(path):
+			failures.append("%s must stay outside the static GameRoot bridge graph" % feature)
 	var root = script.new()
 	if root._safe_boot_instance != null or root._import_save_instance != null:
 		failures.append("constructing a root must leave boot and import helpers uninitialized")
@@ -5520,7 +5631,10 @@ func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> v
 		failures.append("desktop title must schedule canvas warmup without a splash")
 	if DisplayServer.get_name() == "headless" and BootSplashOverlay.warm_up_canvas(root):
 		failures.append("headless startup must skip the canvas viewport")
-	root.free()
+	var desktop = root
+	desktop.set_process(false)
+	for tick in 90:
+		desktop.advance_frame()
 	root = script.new()
 	add_child(root)
 	root._prefs.platform_kind_override = "android"
@@ -5603,6 +5717,9 @@ func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> v
 	for host in hosts:
 		host.free()
 	Engine.max_fps = original_fps
+	if desktop.phase != "title" or desktop._title_menu_cursor >= 0 or desktop._settings_ux._boot_heap_compacted:
+		failures.append("desktop must stay on the title intro without compacting after both timers expire")
+	desktop.free()
 	if not root._settings_ux._boot_heap_compacted:
 		failures.append("title heap compaction must run after the splash and logo fades")
 	var probe := HeapCompactionProbe.new()
@@ -6024,7 +6141,13 @@ func _test_mobile_title_save_prefetch(script: GDScript, failures: Array[String])
 	for cycle in 3:
 		root._prefs.platform_kind_override = "desktop" if cycle == 2 else "android"
 		root.overlays.open_save_confirm(26, Vector2.ZERO, false, true, true, true)
-		root._prefetch_save_slot_assets(26)
+		if cycle == 0:
+			var loader := _PresentationProbe.new()
+			if not loader.VerifyColdMapWarmup(1005, Callable(root, "_prefetch_save_slot_assets"), 26):
+				failures.append("a real slot preview must warm only its cold map through GameSessionController")
+			loader.free()
+		else:
+			root._prefetch_save_slot_assets(26)
 		db.drain_prefetch_tasks()
 		if cycle == 0 and db.pending_prefetch_count() != 4:
 			failures.append("title preview must stage the first four images")
