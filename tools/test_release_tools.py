@@ -1624,6 +1624,18 @@ class PackagingBoundaryTests(unittest.TestCase):
         self.assertEqual(inj_cmd[inj_cmd.index("--icon") + 1], str(icon_file))
 
     def test_release_audit_fails_closed_on_corrupt_brotli_json(self) -> None:
+        class DecoderError(Exception):
+            pass
+
+        decoder = mock.Mock(error=DecoderError)
+        decoder.decompress.side_effect = DecoderError("decoder failed")
+        for provider in ("brotli", "brotlicffi"):
+            modules = {"brotli": None, provider: decoder}
+            with self.subTest(provider=provider), mock.patch.dict("sys.modules", modules):
+                with self.assertRaises(ValueError) as caught:
+                    brotli_json.decompress_bytes(b"not-valid-brotli")
+                self.assertIsInstance(caught.exception.__cause__, DecoderError)
+
         with tempfile.TemporaryDirectory() as tmp:
             dist = Path(tmp)
             gd = dist / "game_data"
@@ -1634,6 +1646,16 @@ class PackagingBoundaryTests(unittest.TestCase):
                 any("programs.json.br" in e for e in errors),
                 f"expected corrupt .json.br failure, got: {errors}",
             )
+            self.assertIn("failed to scan brotli JSON for privacy: game_data/programs.json.br", errors)
+
+            pak = dist / "work/all/media.pak"
+            pak.parent.mkdir(parents=True)
+            pack_media.write_pak([("Picture/hero.png", b"image")], pak)
+            errors, stats = release_audit.audit(dist, strict=True)
+            self.assertEqual(stats["pak_entries"], 1)
+            self.assertIn("failed to scan brotli JSON for privacy: game_data/programs.json.br", errors)
+            self.assertIn("failed to check program assets: game_data/programs.json.br", errors)
+            self.assertNotIn("program_asset_total", stats)
 
 
 if __name__ == "__main__":

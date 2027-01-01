@@ -348,7 +348,12 @@ def audit(
     prog_path = dist / "game_data/programs.json"
     prog_br_path = dist / "game_data/programs.json.br"
     if (prog_path.is_file() or prog_br_path.is_file()) and pak_paths:
-        total_refs, miss = audit_program_assets(prog_path if prog_path.is_file() else prog_br_path, pak_paths)
+        programs = prog_path if prog_path.is_file() else prog_br_path
+        try:
+            total_refs, miss = audit_program_assets(programs, pak_paths)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            errors.append(f"failed to check program assets: game_data/{programs.name}")
+            return errors, stats
         stats["program_asset_total"] = total_refs
         stats["program_asset_missing"] = len(miss)
         if missing_out is not None:

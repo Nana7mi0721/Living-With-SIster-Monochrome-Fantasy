@@ -94,12 +94,16 @@ def decompress_bytes(data: bytes) -> bytes:
         return brotli.decompress(data)
     except ImportError:
         pass
+    except brotli.error as exc:
+        raise ValueError("invalid Brotli data") from exc
     try:
         import brotlicffi  # type: ignore[import-not-found]
 
         return brotlicffi.decompress(data)
     except ImportError:
         pass
+    except brotlicffi.error as exc:
+        raise ValueError("invalid Brotli data") from exc
     cli = shutil.which("brotli")
     if cli:
         proc = subprocess.run([cli, "-d", "-c"], input=data, capture_output=True, check=True)
