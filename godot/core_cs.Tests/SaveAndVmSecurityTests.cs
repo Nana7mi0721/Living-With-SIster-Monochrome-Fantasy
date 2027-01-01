@@ -919,6 +919,57 @@ public sealed class SaveAndVmSecurityTests
     }
 
     [Fact]
+    public void RegularFileIo_PosixUnrestrictedRoot_ReadsTraversablePathsAndRejectsLinks()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        string tmp = CreateTempDir("posix_open_read");
+        string restrictedDir = Path.Combine(tmp, "仅穿透");
+        Directory.CreateDirectory(restrictedDir);
+        byte[] payload = Encoding.UTF8.GetBytes("posix database payload");
+        string restrictedTarget = Path.Combine(restrictedDir, "目标.json");
+        File.WriteAllBytes(restrictedTarget, payload);
+
+        try
+        {
+            File.SetUnixFileMode(restrictedDir, UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+            using (FileStream stream = RegularFileIo.OpenRead(restrictedTarget))
+            using (var ms = new MemoryStream())
+            {
+                stream.CopyTo(ms);
+                Assert.Equal(payload, ms.ToArray());
+            }
+
+            string realDir = Path.Combine(tmp, "real");
+            Directory.CreateDirectory(realDir);
+            string linkedDir = Path.Combine(tmp, "prefix-symlink");
+            Directory.CreateSymbolicLink(linkedDir, realDir);
+            string linkedParentTarget = Path.Combine(linkedDir, "中文目标.json");
+            File.WriteAllBytes(linkedParentTarget, payload);
+
+            using (FileStream stream = RegularFileIo.OpenRead(linkedParentTarget))
+            using (var ms = new MemoryStream())
+            {
+                stream.CopyTo(ms);
+                Assert.Equal(payload, ms.ToArray());
+            }
+
+            Assert.ThrowsAny<IOException>(() => RegularFileIo.OpenRead(linkedParentTarget, verifiedRoot: tmp));
+
+            string leafLink = Path.Combine(tmp, "leaf-symlink.json");
+            File.CreateSymbolicLink(leafLink, restrictedTarget);
+            Assert.Throws<IOException>(() => RegularFileIo.OpenRead(leafLink));
+        }
+        finally
+        {
+            File.SetUnixFileMode(restrictedDir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
     public void LoadRetailSave_FailureAfterMutation_RestoresPriorActiveSessionIntact()
     {
         string tmp = CreateTempDir("retail_rollback");

@@ -52,10 +52,10 @@ internal static class RegularFileIo
         uint dwFlags);
 
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
-    private static extern int open(string pathname, int flags);
+    private static extern int open([MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, int flags);
 
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi)]
-    private static extern int openat(int dirfd, string pathname, int flags);
+    private static extern int openat(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, int flags);
 
     [DllImport("libc", SetLastError = true)]
     private static extern int close(int fd);
@@ -343,51 +343,43 @@ internal static class RegularFileIo
 
         int dirFd = -1;
         bool ownDirFd = false;
-        string relativePath;
 
         try
         {
+            int fd;
             if (verifiedRoot != null)
             {
                 dirFd = open(verifiedRoot, oReadOnly | oDirectory | oCloExec);
                 if (dirFd < 0)
                     ThrowPosixOpenError(Marshal.GetLastPInvokeError(), fullPath, eloop);
                 ownDirFd = true;
-                relativePath = Path.GetRelativePath(verifiedRoot, fullPath);
+                string relativePath = Path.GetRelativePath(verifiedRoot, fullPath);
+                string[] parts = relativePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0)
+                    throw new IOException($"Refusing directory as regular file: {Path.GetFileName(fullPath)}");
+
+                for (int i = 0; i < parts.Length - 1; i++)
+                {
+                    string part = parts[i];
+                    if (part is "." or "..")
+                        throw new IOException($"Refusing relative traversal component: {Path.GetFileName(fullPath)}");
+                    int nextFd = openat(dirFd, part, dirFlags);
+                    if (nextFd < 0)
+                        ThrowPosixOpenError(Marshal.GetLastPInvokeError(), fullPath, eloop);
+                    close(dirFd);
+                    dirFd = nextFd;
+                }
+
+                string leaf = parts[^1];
+                if (leaf is "." or "..")
+                    throw new IOException($"Refusing invalid file leaf: {Path.GetFileName(fullPath)}");
+                fd = openat(dirFd, leaf, fileFlags);
             }
             else
             {
-                string? root = Path.GetPathRoot(fullPath);
-                if (string.IsNullOrEmpty(root))
-                    throw new IOException("File path has no root directory.");
-                dirFd = open(root, oReadOnly | oDirectory | oCloExec);
-                if (dirFd < 0)
-                    ThrowPosixOpenError(Marshal.GetLastPInvokeError(), fullPath, eloop);
-                ownDirFd = true;
-                relativePath = fullPath[root.Length..];
+                fd = open(fullPath, fileFlags);
             }
 
-            string[] parts = relativePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 0)
-                throw new IOException($"Refusing directory as regular file: {Path.GetFileName(fullPath)}");
-
-            for (int i = 0; i < parts.Length - 1; i++)
-            {
-                string part = parts[i];
-                if (part is "." or "..")
-                    throw new IOException($"Refusing relative traversal component: {Path.GetFileName(fullPath)}");
-                int nextFd = openat(dirFd, part, dirFlags);
-                if (nextFd < 0)
-                    ThrowPosixOpenError(Marshal.GetLastPInvokeError(), fullPath, eloop);
-                close(dirFd);
-                dirFd = nextFd;
-            }
-
-            string leaf = parts[^1];
-            if (leaf is "." or "..")
-                throw new IOException($"Refusing invalid file leaf: {Path.GetFileName(fullPath)}");
-
-            int fd = openat(dirFd, leaf, fileFlags);
             if (fd < 0)
                 ThrowPosixOpenError(Marshal.GetLastPInvokeError(), fullPath, eloop);
 
