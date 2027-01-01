@@ -98,12 +98,17 @@ static func _split_gauge_run(draw_font: Font, text: String, px: int) -> Dictiona
 
 
 ## Multi-run text renderer used for WOLF opcode-150 kind-2/4 text pictures.
-## Inherits Label so existing node/text/size contracts hold while _draw() paints mixed
-## \f[n] sizes, \c[n] colors, \E outlines, and <R> tails on a common baseline.
+## Extends Control directly so Godot's Label never runs redundant hidden HarfBuzz shaping
+## while _draw() paints mixed \f[n] sizes, \c[n] colors, \E outlines, and <R> tails.
 class PictureTextLabel:
-	extends Label
+	extends Control
 
-	var runs: Array = []  # Array of {text, pos, size, color, has_color, outline}
+	var text: String = ""
+	var font_size: int = 20
+	var runs: Array = []:  # Array of {text, pos, size, color, has_color, outline}
+		set(value):
+			runs = value
+			queue_redraw()
 
 	func _paint_span(draw_font: Font, pos: Vector2, text: String, px: int, col: Color, has_outline: bool, outline_color: Color) -> void:
 		var draw_pos := pos.round()

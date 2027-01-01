@@ -201,6 +201,7 @@ var _active_import_batch_id: String:
 var _use_packed_vm_bridge := false
 var _use_packed_key_eval := false
 var _use_packed_pictures := false
+var _vm_has_pending_pictures := false
 var _vm_has_queued_pic_queries := false
 var _vm_has_wait_key_input := false
 var _live_wall_second_cache := -1
@@ -501,6 +502,7 @@ func _start_game(staged: bool = false) -> void:
 		and vm.has_method("BeginFrameInputWithKeyStatePacked") \
 		and vm.has_method("SyncPackedKeyState")
 	_use_packed_pictures = vm != null and vm.has_method("TakePicturesPacked")
+	_vm_has_pending_pictures = vm != null and vm.has_method("HasPendingPictures")
 	_vm_has_queued_pic_queries = vm != null \
 		and vm.has_method("HasQueuedPictures") \
 		and vm.has_method("HasQueuedPictureForSlot") \
@@ -1384,7 +1386,10 @@ func _suppress_confirmed_action_until_release() -> void:
 func _flush_pending_pictures() -> void:
 	if vm == null:
 		return
-	if _vm_has_queued_pic_queries and not bool(vm.HasQueuedPictures()):
+	if _vm_has_pending_pictures:
+		if not bool(vm.HasPendingPictures()):
+			return
+	elif _vm_has_queued_pic_queries and not bool(vm.HasQueuedPictures()):
 		return
 	if _use_packed_pictures:
 		var packed: Dictionary = vm.TakePicturesPacked()
@@ -2131,7 +2136,8 @@ func _on_load_completed() -> void:
 func _on_clear_pictures() -> void:
 	if vm != null:
 		if _use_packed_pictures:
-			vm.TakePicturesPacked()
+			if not _vm_has_pending_pictures or bool(vm.HasPendingPictures()):
+				vm.TakePicturesPacked()
 		else:
 			vm.TakePicturesJson()
 		if vm.has_method("InvalidatePictureStateCache"):

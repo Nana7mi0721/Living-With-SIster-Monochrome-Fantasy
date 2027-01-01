@@ -432,7 +432,7 @@ public partial class PresentationTest : Node
 
     private static int DrainPictureCount(VmController vm)
     {
-        using var batch = vm.TakePicturesPacked();
+        var batch = vm.TakePicturesPacked();
         return batch.Count == 0 ? 0 : batch["count"].AsInt32();
     }
 
@@ -442,7 +442,17 @@ public partial class PresentationTest : Node
         AddChild(vm);
         PictureCmd hud = HudPicture();
         vm.Picture(hud);
+        Check(vm.HasPendingPictures(), "Queued picture must report HasPendingPictures() == true");
         Check(DrainPictureCount(vm) == 1, "First HUD draw must cross the bridge");
+        Check(!vm.HasPendingPictures(), "Drained picture queue must report HasPendingPictures() == false");
+        var emptyBatchA = vm.TakePicturesPacked();
+        var emptyBatchB = vm.TakePicturesPacked();
+        Check(emptyBatchA.Count == 0 && ReferenceEquals(emptyBatchA, emptyBatchB),
+            "Empty TakePicturesPacked() calls must reuse the same empty dictionary instance");
+        long emptyAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++) _ = vm.TakePicturesPacked();
+        long emptyAlloc = GC.GetAllocatedBytesForCurrentThread() - emptyAllocBefore;
+        Check(emptyAlloc == 0, $"Empty TakePicturesPacked() allocated {emptyAlloc} bytes");
         vm.StepFrame();
         vm.Picture(HudPicture());
         Check(!vm.HasQueuedPictures() && DrainPictureCount(vm) == 0, "Equal HUD payloads must stay local across frames");
@@ -627,7 +637,7 @@ public partial class PresentationTest : Node
         vm.Picture(HudPicture(6001));
         var move = HudPicture(6001, PictureAction.Move, file: "", args: [0, 1, 1, 1, 255, 12, 14, 100]);
         for (int i = 1; i < 4096; i++) vm.Picture(move);
-        using var batch = vm.TakePicturesPacked();
+        var batch = vm.TakePicturesPacked();
         int[] meta = batch["meta"].AsInt32Array();
         Check(batch["count"].AsInt32() == 3 && meta[0] == int.MinValue && meta[1] == (int)PictureAction.Erase
             && meta.AsSpan(7, 7).SequenceEqual([6000, (int)PictureAction.Draw, 1, 2, 3, 2, 0])

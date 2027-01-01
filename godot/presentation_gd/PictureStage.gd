@@ -1187,16 +1187,12 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 			if texture != null:
 				resolved_file = "SystemGraphic/TitleGraphic.png"
 
-	var holder := _node_pool.acquire(number, not is_window and (defer_preview or defer_hidden_restore or texture != null),
-		not is_window and not text.is_empty())
+	var holder := _node_pool.acquire_window(number, _shapes, sys_spec, texture, args, assets, resolved_file) if is_window \
+		else _node_pool.acquire(number, defer_preview or defer_hidden_restore or texture != null, not text.is_empty())
 	var size: Vector2
 	if is_window:
-		if (number == 12004 or number == 12005) and str(sys_spec.get("shape", "")) == "TRI":
-			holder.set_meta("save_page_arrow", true)
-		var win_child := _shapes.build_window_node(sys_spec, texture, args, assets, resolved_file)
+		var win_child := holder.get_child(0) as Control
 		size = win_child.get_meta("window_size", win_child.size)
-		holder.add_child(win_child)
-		win_child.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	elif defer_preview:
 		size = Vector2.ZERO
 		holder.set_meta(&"resolved_file", file)
@@ -1223,10 +1219,10 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		var layout := _measure_text(text)
 		size = layout["size"]
 		var label := holder.get_child(0) as _PictureTextLayout.PictureTextLabel
+		label.font_size = int(layout["font_size"])
+		label.text = layout["text"]
 		label.runs = layout["runs"]
 		label.size = size
-		label.add_theme_font_size_override("font_size", int(layout["font_size"]))
-		label.text = layout["text"]
 	elif file.is_empty() and text.is_empty() and (_arg(args, 4, 255) == 0 or kind == 2):
 		size = Vector2.ZERO
 	elif _PictureSlotTrimHelper.is_save_preview_path(file):
@@ -1906,11 +1902,10 @@ func _update_text_picture(holder: Control, text: String) -> bool:
 	var layout := _measure_text(text)
 	var size: Vector2 = layout["size"]
 	label.text = layout["text"]
+	label.font_size = int(layout["font_size"])
 	label.runs = layout["runs"]
 	label.position = Vector2.ZERO
 	label.size = size
-	label.add_theme_font_size_override("font_size", int(layout["font_size"]))
-	label.queue_redraw()
 	holder.set_meta("base_size", size)
 	holder.size = size
 	return true

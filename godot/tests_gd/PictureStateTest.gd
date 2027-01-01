@@ -69,11 +69,13 @@ func run_suite() -> bool:
 	var holder: Control = stage._pictures.get(6200)
 	check(holder != null and holder.get_child_count() == 1, "HUD text has one child")
 	if holder != null and holder.get_child_count() == 1:
-		var label := holder.get_child(0) as Label
-		check(label != null, "HUD text child is a Label")
+		var child := holder.get_child(0)
+		var label := child as PictureTextLayout.PictureTextLabel
+		check(label != null and not (child is Label), "HUD text child is a lightweight PictureTextLabel Control")
 		if label != null:
 			print("[PictureStateTest] HUD label='%s'" % label.text)
 			check(label.text == "8:30", "formatting tokens are stripped from the HUD label")
+			check(label.font_size == 24, "HUD label records parsed font_size")
 			check(label.size.x > 0.0 and label.size.y > 0.0, "HUD label measured positive size")
 
 	# The VM bridge must answer 124 through the same stage, and report the WOLF mouse
@@ -166,8 +168,8 @@ func run_suite() -> bool:
 	var clock: Control = stage._pictures.get(6200)
 	check(clock != null, "CE217 draws the 6200 clock picture")
 	var clock_text := ""
-	if clock != null and clock.get_child_count() > 0 and clock.get_child(0) is Label:
-		clock_text = (clock.get_child(0) as Label).text
+	if clock != null and clock.get_child_count() > 0 and clock.get_child(0) is PictureTextLayout.PictureTextLabel:
+		clock_text = (clock.get_child(0) as PictureTextLayout.PictureTextLabel).text
 	check(clock_text.contains("8:"), "CE217 clock text carries the hour (got '%s')" % clock_text)
 	check(vm.GetVar(4) == 8, "CE217 leaves the hour at 8")
 	check(vm.GetVar(5) == 30, "CE217 leaves the minute at 30")
@@ -1017,16 +1019,44 @@ func _test_bedroom_picture_pool(assets: AssetDB) -> void:
 	check(hidden.get_child(0).texture == assets.texture(file) and stage.trimmed_texture_count() == 0,
 		"unhiding restores the pooled raster in place")
 	stage.clear_pictures()
-	for i in 65:
+	for i in pool.RASTER_CAP + 1:
 		stage.draw_picture(300 + i, 0, file, "", [0, 1, 1, 1, 255, 0, 0, 100], 0, 0)
-	for i in 65:
+	for i in pool.TEXT_CAP + 1:
 		stage.draw_picture(400 + i, 0, "", "text", [0, 1, 1, 1, 255, 0, 0, 100], 0, 2)
-	var overflow := [stage.picture_node(364).get_instance_id(), stage.picture_node(464).get_instance_id()]
+	var overflow := [
+		stage.picture_node(300 + pool.RASTER_CAP).get_instance_id(),
+		stage.picture_node(400 + pool.TEXT_CAP).get_instance_id(),
+	]
 	stage.clear_pictures()
 	await get_tree().process_frame
-	check(pool.raster.size() == 64 and pool.text.size() == 64
+	check(pool.raster.size() == pool.RASTER_CAP and pool.text.size() == pool.TEXT_CAP
 		and not is_instance_id_valid(overflow[0]) and not is_instance_id_valid(overflow[1]), "excess holders are freed")
+	# Window holders (NinePatchRect and SysGraphic TextureRect) recycle and reuse cleanly.
+	var win_nine := stage.draw_picture(500, 0, "", "", [0, 200, 80, 0, 255, 10, 10, 100], 0, 3)
+	var win_rect := stage.draw_picture(501, 0, "<SQUARE>", "", [0, 160, 40, 0, 255, 10, 100, 100], 0, 3)
+	var win_nine_id := win_nine.get_instance_id()
+	var win_nine_child_id := win_nine.get_child(0).get_instance_id()
+	var win_rect_id := win_rect.get_instance_id()
+	var win_rect_child_id := win_rect.get_child(0).get_instance_id()
+	stage.clear_pictures()
+	check(pool.window_nine.size() == 1 and pool.window_rect.size() == 1
+		and win_nine.get_child(0).texture == null and win_rect.get_child(0).texture == null
+		and win_nine.get_meta_list().is_empty() and win_rect.get_meta_list().is_empty(),
+		"window nine-patch and sysgraphic rect holders return reset to pool")
+	var win_nine_reused := stage.draw_picture(502, 0, "", "", [0, 120, 60, 0, 255, 20, 20, 100], 0, 3)
+	var win_rect_reused := stage.draw_picture(503, 0, "<SQUARE>", "", [0, 90, 24, 0, 255, 20, 120, 100], 0, 3)
+	check(win_nine_reused.get_instance_id() == win_nine_id
+		and win_nine_reused.get_child(0).get_instance_id() == win_nine_child_id
+		and win_nine_reused.size == Vector2(120, 60),
+		"nine-patch window reuses pooled holder and child with updated size")
+	check(win_rect_reused.get_instance_id() == win_rect_id
+		and win_rect_reused.get_child(0).get_instance_id() == win_rect_child_id
+		and win_rect_reused.size == Vector2(90, 24),
+		"sysgraphic rect window reuses pooled holder and child with updated size")
+	stage.clear_pictures()
 	stage.free()
+	check(not is_instance_id_valid(win_nine_id) and not is_instance_id_valid(win_rect_id),
+		"stage destruction frees pooled window holders")
 	for id in ids:
 		check(not is_instance_id_valid(id) and not is_instance_id_valid(ids[id]), "stage destruction frees both pooled nodes")
 	var detached := PictureStage.new(assets)
@@ -1532,8 +1562,8 @@ func _test_draw_opacity_and_inplace_text_update() -> void:
 	check(int(s6235.get("current", {}).get("opacity", -1)) == 255,
 		"kind=2 HUD text update with duration=5 must keep opacity=255")
 	if text_node_2 != null and text_node_2.get_child_count() == 1:
-		var lbl := text_node_2.get_child(0) as Label
-		check(lbl != null and lbl.text == " 10/10",
+		var lbl := text_node_2.get_child(0) as PictureTextLayout.PictureTextLabel
+		check(lbl != null and lbl.text == " 10/10" and lbl.font_size == 12,
 			"in-place HUD text update must refresh label text")
 	var rect_after := probe.picture_rect(6235)
 	check(rect_after.size.x >= rect_before.size.x,

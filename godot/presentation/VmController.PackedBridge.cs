@@ -20,6 +20,17 @@ public partial class VmController
     private readonly HashSet<int> _dirtySnapshotSlots = new();
     private readonly HashSet<int> _snapshotPolledSlots = new();
     private readonly Godot.Collections.Array<int> _snapshotPollBuffer = new();
+    // Borrowed by callers until the next drain; callers must not Dispose() them.
+    private readonly Godot.Collections.Dictionary _emptyPackedPictures = new();
+    private readonly Godot.Collections.Dictionary _packedPictures = new();
+    private int[] _packedMetaBuf = Array.Empty<int>();
+    private string[] _packedFilesBuf = Array.Empty<string>();
+    private string[] _packedTextsBuf = Array.Empty<string>();
+    private int[] _packedArgsOffsetsBuf = Array.Empty<int>();
+    private int[] _packedArgsFlatBuf = Array.Empty<int>();
+    private int[] _packedAnimOffsetsBuf = Array.Empty<int>();
+    private int[] _packedAnimFlatBuf = Array.Empty<int>();
+    private const int PackedScratchRetentionLimit = 16384;
     private float _snapshotPointerX;
     private float _snapshotPointerY;
     private bool _hasPictureStateSnapshot;
@@ -76,6 +87,8 @@ public partial class VmController
         _snapshotPolledSlots.Clear();
         return _snapshotPollBuffer;
     }
+
+    public bool HasPendingPictures() => _pictureQueue.Count > 0;
 
     public bool HasQueuedPictures() => _pictureQueue.Count > 0;
 
@@ -145,12 +158,26 @@ public partial class VmController
         _pictureStateFrameCache.Remove(baseKey | 10L);
     }
 
+    private static void EnsureScratchBuffer<T>(ref T[] buffer, int needed)
+    {
+        if (buffer.Length >= needed) return;
+        int next = buffer.Length == 0 ? 64 : buffer.Length * 2;
+        if (next < needed) next = needed;
+        buffer = new T[next];
+    }
+
+    private static void TrimOversizedBuffer<T>(ref T[] buffer)
+    {
+        if (buffer.Length > PackedScratchRetentionLimit)
+            buffer = Array.Empty<T>();
+    }
+
     /// <summary>Drain queued picture commands as flat packed typed arrays (zero JSON churn).</summary>
     public Godot.Collections.Dictionary TakePicturesPacked()
     {
         int count = _pictureQueue.Count;
         if (count == 0)
-            return new Godot.Collections.Dictionary();
+            return _emptyPackedPictures;
 
         int totalArgs = 0;
         int totalAnim = 0;
@@ -161,13 +188,23 @@ public partial class VmController
             if (cmd.Animate != null) totalAnim += cmd.Animate.Length;
         }
 
-        var meta = new int[count * 7];
-        var files = new string[count];
-        var texts = new string[count];
-        var argsOffsets = new int[count + 1];
-        var argsFlat = totalArgs > 0 ? new int[totalArgs] : Array.Empty<int>();
-        var animOffsets = new int[count + 1];
-        var animFlat = totalAnim > 0 ? new int[totalAnim] : Array.Empty<int>();
+        int metaLen = count * 7;
+        int offsetsLen = count + 1;
+        EnsureScratchBuffer(ref _packedMetaBuf, metaLen);
+        EnsureScratchBuffer(ref _packedFilesBuf, count);
+        EnsureScratchBuffer(ref _packedTextsBuf, count);
+        EnsureScratchBuffer(ref _packedArgsOffsetsBuf, offsetsLen);
+        EnsureScratchBuffer(ref _packedAnimOffsetsBuf, offsetsLen);
+        if (totalArgs > 0) EnsureScratchBuffer(ref _packedArgsFlatBuf, totalArgs);
+        if (totalAnim > 0) EnsureScratchBuffer(ref _packedAnimFlatBuf, totalAnim);
+
+        int[] meta = _packedMetaBuf;
+        string[] files = _packedFilesBuf;
+        string[] texts = _packedTextsBuf;
+        int[] argsOffsets = _packedArgsOffsetsBuf;
+        int[] argsFlat = _packedArgsFlatBuf;
+        int[] animOffsets = _packedAnimOffsetsBuf;
+        int[] animFlat = _packedAnimFlatBuf;
 
         int argWrite = 0;
         int animWrite = 0;
@@ -205,17 +242,30 @@ public partial class VmController
         _pictureQueue.Clear();
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
 
-        return new Godot.Collections.Dictionary
-        {
-            ["count"] = count,
-            ["meta"] = meta,
-            ["files"] = files,
-            ["texts"] = texts,
-            ["args_offsets"] = argsOffsets,
-            ["args_flat"] = argsFlat,
-            ["anim_offsets"] = animOffsets,
-            ["anim_flat"] = animFlat,
-        };
+        _packedPictures["count"] = count;
+        _packedPictures["meta"] = Variant.CreateFrom(meta.AsSpan(0, metaLen));
+        _packedPictures["files"] = Variant.CreateFrom(files.AsSpan(0, count));
+        _packedPictures["texts"] = Variant.CreateFrom(texts.AsSpan(0, count));
+        _packedPictures["args_offsets"] = Variant.CreateFrom(argsOffsets.AsSpan(0, offsetsLen));
+        _packedPictures["args_flat"] = totalArgs > 0
+            ? Variant.CreateFrom(argsFlat.AsSpan(0, totalArgs))
+            : Variant.CreateFrom(Span<int>.Empty);
+        _packedPictures["anim_offsets"] = Variant.CreateFrom(animOffsets.AsSpan(0, offsetsLen));
+        _packedPictures["anim_flat"] = totalAnim > 0
+            ? Variant.CreateFrom(animFlat.AsSpan(0, totalAnim))
+            : Variant.CreateFrom(Span<int>.Empty);
+
+        Array.Clear(files, 0, count);
+        Array.Clear(texts, 0, count);
+        TrimOversizedBuffer(ref _packedMetaBuf);
+        TrimOversizedBuffer(ref _packedFilesBuf);
+        TrimOversizedBuffer(ref _packedTextsBuf);
+        TrimOversizedBuffer(ref _packedArgsOffsetsBuf);
+        TrimOversizedBuffer(ref _packedArgsFlatBuf);
+        TrimOversizedBuffer(ref _packedAnimOffsetsBuf);
+        TrimOversizedBuffer(ref _packedAnimFlatBuf);
+
+        return _packedPictures;
     }
 
     // Godot marshalling rejects Nullable<int>; int.MinValue is the bridge's "no answer" sentinel.
