@@ -4327,25 +4327,18 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.phase = "title"
 	root.overlays.open_mod_manager(test_abs.path_join("mods"), null, false, false, test_abs, root.session, false)
 	root.overlays._pending_picker_owner = "mods"
+	root.overlays._mods_picker_active = true
 	if not root._can_present_pending_import_batch():
 		failures.append("_can_present_pending_import_batch must allow picker callback when initiating Mod Manager is open")
-	var fake_mod_zip := test_abs.path_join("not_a_real_mod.zip")
-	var f_mz := FileAccess.open(fake_mod_zip, FileAccess.WRITE)
-	if f_mz != null:
-		f_mz.store_buffer(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
-		f_mz.close()
-	root._pending_import_batches.clear()
-	root._pending_import_batches.append({
-		"batch_id": "picker_mod_batch_01",
-		"source": "android_picker",
-		"files": [{
-			"staging_path": fake_mod_zip,
-			"display_name": "not_a_real_mod.zip",
-			"detected_magic": "zip",
-			"size_bytes": 4,
-		}],
-	})
+	var picker_queue: Object = root._ensure_import_staging_queue()
+	var picker_stage: Dictionary = picker_queue.call("StageBytes", "picker_mod_batch_01", "android_picker",
+		"not_a_real_mod.zip", PackedByteArray([0x50, 0x4B, 0x05, 0x06]), "application/zip")
+	if not picker_stage.get("ok", false):
+		failures.append("Mod picker test batch must enter the staging queue")
+	root._pending_import_batches.assign(picker_queue.call("PollPendingBatches"))
 	root._try_present_pending_import_batch()
+	if root.overlays._mods_picker_active or not root.overlays.pending_picker_owner().is_empty():
+		failures.append("verified batch must reach the Mod picker")
 	if root.overlays.save_transfer_open():
 		failures.append("mods picker owner batch must route directly to Mod Manager without opening Save Transfer modal")
 	if not root.overlays.mod_manager_open():

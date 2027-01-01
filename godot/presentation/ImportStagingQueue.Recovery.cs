@@ -9,6 +9,7 @@ namespace Lwsmf.Presentation;
 public partial class ImportStagingQueue
 {
     internal Action? BeforeOrphanConfirmation { get; set; }
+    internal Action? BeforeFileHash { get; set; }
 
     public Godot.Collections.Array PollPendingBatches()
     {
@@ -43,6 +44,19 @@ public partial class ImportStagingQueue
             LastError = err;
         }
         return JsonSerializer.Serialize(index, PresentationJsonContext.SaveIndented.PendingImportsIndex);
+    }
+
+    public Godot.Collections.Dictionary GetVerifiedPendingBatch(string batchId)
+    {
+        LastError = "";
+        if (!TryValidateBatchId(batchId, out string safeBatchId, out string err)
+            || !TryLoadValidIndex(out PendingImportsIndex index, out err, importBatchId: safeBatchId)
+            || index.Batches.Count == 0)
+        {
+            LastError = err;
+            return new Godot.Collections.Dictionary();
+        }
+        return BatchToGodotDictionary(index.Batches[0]);
     }
 
     public bool AckImportBatch(string batchId)
@@ -316,7 +330,7 @@ public partial class ImportStagingQueue
         return removedCount;
     }
 
-    private bool TryLoadValidIndex(out PendingImportsIndex validIndex, out string error)
+    private bool TryLoadValidIndex(out PendingImportsIndex validIndex, out string error, string? importBatchId = null)
     {
         validIndex = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
         error = "";
@@ -347,13 +361,17 @@ public partial class ImportStagingQueue
         string transientDiagnostic = "";
         foreach (ImportBatchPayload batch in snapshotBatches)
         {
+            if (importBatchId != null && batch.BatchId != importBatchId)
+                continue;
             bool ok;
             ImportBatchPayload? validBatch = null;
             string batchErr = "";
             bool transientIoError = false;
             try
             {
-                ok = ValidateExternalBatch(batch, stagingRoot, out validBatch, out batchErr, out transientIoError);
+                // Size and mtime can be restored after a rewrite. Only polling may reuse a digest.
+                ok = ValidateExternalBatch(batch, stagingRoot, out validBatch, out batchErr, out transientIoError,
+                    allowCachedHash: importBatchId == null);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -420,7 +438,8 @@ public partial class ImportStagingQueue
         string stagingRoot,
         out ImportBatchPayload? validated,
         out string error,
-        out bool transientIoError)
+        out bool transientIoError,
+        bool allowCachedHash = false)
     {
         validated = null;
         error = "";
@@ -514,7 +533,8 @@ public partial class ImportStagingQueue
                     error = "拒绝链接文件进入 Staging 队列";
                     return false;
                 }
-                fileLength = new FileInfo(canonicalFilePath).Length;
+                var info = new FileInfo(canonicalFilePath);
+                fileLength = info.Length;
                 if (fileLength <= 0)
                 {
                     error = $"Staging 文件为空: {safeName}";
@@ -530,14 +550,29 @@ public partial class ImportStagingQueue
                 }
 
                 magic = DetectMagic(head, safeName);
-                string actualSha = ComputeFileSha256(canonicalFilePath);
-                if (!string.IsNullOrWhiteSpace(file.Sha256)
-                    && !string.Equals(file.Sha256.Trim(), actualSha, StringComparison.OrdinalIgnoreCase))
+                long lastWriteTimeUtcTicks = info.LastWriteTimeUtc.Ticks;
+                string? expectedSha = file.Sha256?.Trim();
+                if (!allowCachedHash
+                    || !FileSha256Cache.TryGet(canonicalFilePath, fileLength, lastWriteTimeUtcTicks, out sha, out string cachedMagic)
+                    || cachedMagic != magic
+                    || (!string.IsNullOrEmpty(expectedSha) && !string.Equals(expectedSha, sha, StringComparison.OrdinalIgnoreCase)))
                 {
-                    error = $"Staging 文件 {safeName} 哈希校验不匹配";
-                    return false;
+                    BeforeFileHash?.Invoke();
+                    sha = ComputeFileSha256(canonicalFilePath);
+                    info.Refresh();
+                    if (info.Length != fileLength || info.LastWriteTimeUtc.Ticks != lastWriteTimeUtcTicks)
+                    {
+                        transientIoError = true;
+                        error = $"暂存文件 {safeName} 在校验时发生变化（待下次轮询重试）";
+                        return false;
+                    }
+                    if (!string.IsNullOrEmpty(expectedSha) && !string.Equals(expectedSha, sha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = $"Staging 文件 {safeName} 哈希校验不匹配";
+                        return false;
+                    }
+                    FileSha256Cache.Set(canonicalFilePath, fileLength, lastWriteTimeUtcTicks, sha, magic);
                 }
-                sha = actualSha;
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {

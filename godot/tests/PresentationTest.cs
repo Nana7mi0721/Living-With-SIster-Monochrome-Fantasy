@@ -390,6 +390,7 @@ public partial class PresentationTest : Node
         TestTruncatedMultipartAndFaviconBypass();
         TestLanPeerClientZoneIdIpv6RestoresInFlight();
         TestImportQueueLockedBatchAndCorruptRename();
+        TestImportHashCacheOnlyServesUnchangedPolls();
         TestImportAckDuringLeasedAppend();
         TestImportRecoveryDuringOrphanCleanup();
         TestPathRedactorAndMediaPakDimensionCap(bridge);
@@ -1381,6 +1382,45 @@ public partial class PresentationTest : Node
         {
             try { Directory.Delete(stageRoot, true); } catch (IOException) { }
         }
+    }
+
+    private void TestImportHashCacheOnlyServesUnchangedPolls()
+    {
+        const string id = "cached_batch";
+        string root = Path.Combine(_ownedSaveDir!, "cached_queue");
+        using var queue = new ImportStagingQueue();
+        queue.SetStagingRoot(root);
+        using var staged = queue.StageBytes(id, "test", "data.bin", [1, 2, 3]);
+        Check(staged["ok"].AsBool(), "Hash cache test requires a staged batch");
+        string path = staged["staging_path"].AsString();
+        string snapshot = File.ReadAllText(Path.Combine(root, ImportStagingQueue.IndexFileName));
+        int hashes = 0;
+        queue.BeforeFileHash = () => hashes++;
+        Check(queue.PollPendingBatches().Count == 1 && hashes == 1, "First poll must hash the file once");
+        string json = queue.PollPendingBatchesJson();
+        Check(json.Contains(staged["sha256"].AsString(), StringComparison.Ordinal) && hashes == 1,
+            "Repeated polls must reuse the verified digest");
+
+        DateTime stamp = File.GetLastWriteTimeUtc(path).AddSeconds(-10);
+        File.SetLastWriteTimeUtc(path, stamp);
+        queue.BeforeFileHash = () =>
+        {
+            hashes++;
+            File.SetLastWriteTimeUtc(path, stamp.AddSeconds(-10));
+        };
+        Check(queue.PollPendingBatches().Count == 0 && hashes == 2 && queue.LastError.Length > 0,
+            "A file changed during validation must be held for retry");
+        queue.BeforeFileHash = () => hashes++;
+        Check(queue.PollPendingBatches().Count == 1 && hashes == 3,
+            "The retry must hash the stable file before caching it");
+        stamp = File.GetLastWriteTimeUtc(path);
+        File.WriteAllBytes(path, [1, 2, 4]);
+        File.SetLastWriteTimeUtc(path, stamp);
+        Check(!queue.IngestExternalBatchJson(snapshot) && hashes == 4,
+            "External intake must reject changed bytes even with the same length and mtime");
+        using var verified = queue.GetVerifiedPendingBatch(id);
+        Check(verified.Count == 0 && hashes == 5 && queue.PollPendingBatches().Count == 0,
+            "Import must rehash the selected batch and reject a same-stamp rewrite");
     }
 
     private void TestImportAckDuringLeasedAppend()

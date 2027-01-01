@@ -650,11 +650,15 @@ func can_present_pending_import_batch(
 func try_present_pending_import_batch(can_present: bool, overlays: Control, session: GameSessionController) -> void:
 	if pending_import_batches.is_empty() or not can_present:
 		return
-	var next_batch: Dictionary = pending_import_batches[0]
-	var batch_id := str(next_batch.get("batch_id", "")).strip_edges()
+	var batch_id := str(pending_import_batches[0].get("batch_id", "")).strip_edges()
 	var picker_owner: String = overlays.pending_picker_owner() if overlays.has_method("pending_picker_owner") else ""
 	if overlays.has_method("clear_pending_picker_owner"):
 		overlays.call("clear_pending_picker_owner")
+	var queue := ensure_import_staging_queue()
+	var next_batch: Dictionary = queue.call("GetVerifiedPendingBatch", batch_id)
+	if next_batch.is_empty():
+		pending_import_batches.pop_front()
+		return
 	active_import_batch_id = batch_id
 	pending_post_import_refresh = false
 	if picker_owner == "mods" and overlays.mod_manager_open() and overlays.has_method("present_mod_import_batch"):

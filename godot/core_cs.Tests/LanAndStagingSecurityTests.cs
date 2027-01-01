@@ -165,6 +165,33 @@ public sealed class LanAndStagingSecurityTests
     }
 
     [Fact]
+    public void StagingIndex_RepeatedPollsReuseDigestsUntilLengthOrTimestampChanges()
+    {
+        using var staging = new StagingFixture();
+        string batch = staging.Batch("pending", "save.json");
+        string file = Path.Combine(staging.Root, "pending", "data.json");
+        File.WriteAllText(staging.IndexPath, $"[{batch}]");
+        int hashes = 0;
+        Action count = () => hashes++;
+        staging.Queue.GetType().GetProperty("BeforeFileHash", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(staging.Queue, count);
+
+        Assert.Equal(["pending"], staging.PendingIds());
+        Assert.Equal(["pending"], staging.PendingIds());
+        Assert.Equal(1, hashes);
+
+        DateTime stamp = File.GetLastWriteTimeUtc(file);
+        File.WriteAllText(file, "{ }");
+        File.SetLastWriteTimeUtc(file, stamp);
+        Assert.Equal(["pending"], staging.PendingIds());
+        Assert.Equal(2, hashes);
+        File.SetLastWriteTimeUtc(file, stamp.AddSeconds(-10));
+        Assert.Equal(["pending"], staging.PendingIds());
+        Assert.Equal(["pending"], staging.PendingIds());
+        Assert.Equal(3, hashes);
+    }
+
+    [Fact]
     public void StagingIndex_ConfirmationRescansForStructuralCorruptionBeforeDeletion()
     {
         using var staging = new StagingFixture();
@@ -1054,14 +1081,17 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("selectedFiles = [];", pageSrc, StringComparison.Ordinal);
         Assert.Contains("window.history.replaceState(null, \"\", \"/\")", pageSrc, StringComparison.Ordinal);
 
-        // Staging queue unlocks StageBytes/CleanupOrphanStagingDirs, tracks StagedBytes separately from ReservedBytes,
-        // and verifies external batches by recomputing SHA-256 directly rather than trusting the metadata cache.
+        // Only polling may reuse a digest. External intake and import must verify file contents.
         string stagingSrc = string.Join("\n", Directory.GetFiles(presDir, "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("public long StagedBytes;", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("DeletingBatchIds", stagingSrc, StringComparison.Ordinal);
         string recoverySrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.Recovery.cs"));
-        Assert.DoesNotContain("FileSha256Cache.TryGet", recoverySrc, StringComparison.Ordinal);
+        string ingestSrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.Ingest.cs"));
+        Assert.DoesNotContain("FileSha256Cache.TryGet", ingestSrc, StringComparison.Ordinal);
         Assert.Contains("ComputeFileSha256", recoverySrc, StringComparison.Ordinal);
+        Assert.Contains("bool allowCachedHash = false", recoverySrc, StringComparison.Ordinal);
+        Assert.Contains("allowCachedHash: importBatchId == null", recoverySrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("allowCachedHash: true", ingestSrc, StringComparison.Ordinal);
     }
 
     [Fact]
