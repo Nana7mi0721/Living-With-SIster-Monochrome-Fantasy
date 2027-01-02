@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+export LWSMF_GAME_DIR="$base/usr/share/lwsmf/game"
+exec "$base/usr/bin/lwsmf" "$@"

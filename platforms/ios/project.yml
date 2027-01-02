@@ -1,0 +1,31 @@
+name: LWSMF
+options:
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  LWSMF:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: build/game
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lwsmf.remake
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        INFOPLIST_FILE: Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CLANG_ENABLE_OBJC_ARC: YES
+    dependencies:
+      - framework: ../../target/aarch64-apple-ios/release-dist/liblwsmf_shell.a
+        embed: false
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: GameController.framework
+      - sdk: Foundation.framework

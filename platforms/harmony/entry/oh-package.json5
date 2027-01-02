@@ -1,0 +1,7 @@
+{
+  "name": "entry",
+  "version": "0.1.2",
+  "dependencies": {
+    "liblwsmf_shell.so": "file:./src/main/cpp/types/liblwsmf_shell"
+  }
+}

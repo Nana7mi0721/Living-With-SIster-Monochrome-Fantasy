@@ -1,0 +1,5 @@
+{
+  "name": "liblwsmf_shell.so",
+  "version": "0.1.2",
+  "types": "./index.d.ts"
+}

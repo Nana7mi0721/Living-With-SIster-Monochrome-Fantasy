@@ -1,0 +1,8 @@
+**/build/
+**/.gradle/
+**/local.properties
+**/*.xcodeproj/
+**/oh_modules/
+**/.hvigor/
+**/libs/
+**/rawfile/game/
