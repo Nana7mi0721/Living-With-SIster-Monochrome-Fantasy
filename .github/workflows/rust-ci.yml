@@ -1,0 +1,195 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - &checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - &rust-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+      - &linux-deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Verify synthetic assets and capture smoke
+        run: |
+          python -m tools.package.smoke "$RUNNER_TEMP/game_data"
+          cargo build --locked -p lwsmf-cli
+          target/debug/lwsmf-cli verify-assets --game-data "$RUNNER_TEMP/game_data" --media-pak godot/tests/fixtures/media_pack_tiny.pak
+          cargo test -p lwsmf-cli --test commands route_writes_a_scripted_trace_without_external_game_assets -- --exact
+          cargo test -p lwsmf-render --test integration pipeline_offscreen
+
+  linux-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - *checkout
+      - *rust-cache
+      - *linux-deps
+      - name: Build native binaries and reject GTK linkage
+        run: |
+          cargo build --locked -p lwsmf-cli
+          binaries=(target/debug/lwsmf-cli)
+          if test -f crates/lwsmf-shell/Cargo.toml; then
+            cargo build --locked -p lwsmf-shell
+            binaries+=(target/debug/lwsmf)
+          else
+            echo '::notice::lwsmf-shell unavailable; checking CLI linkage only'
+          fi
+          for binary in "${binaries[@]}"; do
+            deps=$(ldd "$binary")
+            if grep -Eiq 'libgtk|not found' <<< "$deps"; then exit 1; fi
+          done
+
+  macos-check:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *rust-cache
+      - run: |
+          test "$(uname -m)" = arm64
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --workspace --target aarch64-apple-darwin
+          if test -d platforms; then
+            bash -n platforms/macos/bundle_app.sh
+          else
+            echo '::notice::macOS bundle host not present'
+          fi
+
+  android-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *python
+      - *rust-cache
+      - name: Android SDK, NDK and Rust target
+        run: |
+          rustup target add aarch64-linux-android
+          python -m tools.package.sdk_probe android
+          cargo check --locked --target aarch64-linux-android -p lwsmf-format
+      - name: Gradle manifest and landscape lock
+        run: |
+          python -m tools.package audit-rust --repo .
+          if test -f platforms/android/gradlew; then
+            cd platforms/android
+            bash gradlew --no-daemon :app:processDebugMainManifest
+          elif test -d platforms; then
+            test -s platforms/android/app/src/main/AndroidManifest.xml
+            test -s platforms/android/app/build.gradle.kts || test -s platforms/android/build.gradle.kts
+          else
+            echo '::notice::Android Gradle host not present'
+          fi
+
+  ios-check:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - *checkout
+      - *python
+      - *rust-cache
+      - name: iOS SDK and XcodeGen
+        run: |
+          rustup target add aarch64-apple-ios
+          command -v xcodegen >/dev/null || brew install xcodegen
+          python -m tools.package.sdk_probe ios
+          cargo check --locked --target aarch64-apple-ios -p lwsmf-format
+      - name: Objective-C syntax, landscape and ProMotion
+        run: |
+          python -m tools.package audit-rust --repo .
+          if ! test -d platforms; then
+            echo '::notice::iOS host not present'
+            exit 0
+          fi
+          cd platforms/ios
+          xcodegen generate --spec project.yml
+          plist=$(find . -name Info.plist -print -quit)
+          test "$(plutil -extract CADisableMinimumFrameDurationOnPhone raw "$plist")" = true
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          sources=$(find . \( -name '*.m' -o -name '*.mm' \) -print)
+          test -n "$sources"
+          while IFS= read -r source; do
+            xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc -target arm64-apple-ios15.0 -isysroot "$sdk" "$source"
+          done <<< "$sources"
+
+  ohos-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *python
+      - name: HarmonyOS NEXT cross-compile readiness
+        run: |
+          python -m tools.package.sdk_probe ohos
+          rustc --target aarch64-unknown-linux-ohos --print cfg | grep -Fx 'target_env="ohos"'
+      - name: ArkTS, CMake and auto_rotation_landscape
+        run: |
+          python -m tools.package audit-rust --repo .
+          if test -d platforms; then
+            if test -d platforms/harmony; then
+              cd platforms/harmony
+            else
+              cd platforms/ohos
+            fi
+            grep -rq --include='module.json5' 'auto_rotation_landscape' .
+            grep -rEq --include='*.ets' 'UIAbility|@Entry' .
+            grep -rEq --include='CMakeLists.txt' 'add_library[[:space:]]*\(' .
+          else
+            echo '::notice::HarmonyOS NEXT host not present'
+          fi
+
+  tooling-and-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *python
+      - run: python -m pip install --disable-pip-version-check pillow==12.3.0 numpy==2.2.6
+      - run: python -m tools.package audit-rust --repo .
+      - run: python -m tools.package.github_audit
+      - run: python tools/lint_repo_hygiene.py
+      - run: python tools/lint_decisions.py
+      - run: python tools/release_audit.py --repo-scan
+      - run: python -m compileall -q tools converter oracle
+      - run: python -m unittest discover -s tools -p "test_*.py"
+      - name: Bash syntax
+        shell: bash
+        run: |
+          find tools -name '*.sh' -exec bash -c 'status=0; for f do bash -n "$f" || status=1; done; exit "$status"' _ {} +
