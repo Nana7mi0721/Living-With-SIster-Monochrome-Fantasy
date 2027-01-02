@@ -18,9 +18,13 @@
 | `lint_repo_hygiene.py` | Python 3 | 仓库卫生机械门禁：无开源许可声明与许可文件、无未授权商业资产、UTF-8/LF 编码、注释无审查编号与过去式重构叙事、`PATCH-NN` 补丁编号同步、禁止裸跑 `godot --headless` |
 | `make_asset_stub.py` | Python 3 | 自动化生成离线测试用的占位桩（Asset Stub）数据 |
 | `visual_regression.py` | Python 3 | 基于 SSIM 算法的图层渲染与立绘像素级视觉回归测试 |
+| `diff_wolf_sav.py` | Python 3 | 只读 WOLF RPG `.sav` 解密与结构化差分诊断工具 |
+| `test_astc_media.py` | Python 3 | ASTC 媒体打包与 Android 打包器 ASTC 路径单元测试 |
+| `test_godot_runners.py` | Python 3 | `run_godot_headless.py` 与 `run_godot_test.py` 子进程执行、超时与产物校验单元测试 |
 | `test_lint_repo_hygiene.py` | Python 3 | `lint_repo_hygiene.py` 仓库卫生规则、编码/换行、禁止资产、评论与 `PATCH-NN` 同步单元测试 |
 | `test_release_tools.py` | Python 3 | `extract_release_notes.py`、`generate_release_checksums.py` 与 `.github/workflows/` 契约单元测试 |
 | `test_release_tui.py` | Python 3 | `release_tui.py` 交互配置、平台计划与产物验真单元测试 |
+| `test_template_pruning.py` | Python 3 | 自定义 2D Mono 导出模板模块裁剪与 Android 导出预设回归单元测试 |
 
 ---
 
@@ -32,7 +36,6 @@
 | `extract_release_notes.py` | Python 3 | 从 `CHANGELOG.md` 按 semver tag 提取发版说明（支持预发布回退到基础版本号）并生成 GitHub Release 正文，供 `.github/workflows/release-tag.yml` 调用 |
 | `generate_release_checksums.py` | Python 3 | 为本地构建的发行包产物（`.zip`/`.exe`/`.apk`/`.ipa` 等）生成或校验 `SHA256SUMS.txt` |
 | `release/` | 全平台 | 纯 Python 三端打包与验真模块包：`common.py`（SemVer 校验、临时 `.sln`、文件快照回滚、Godot/dotnet 执行与日志校验）、`win_packager.py`（Windows 导出/ZIP/Inno Setup）、`android_packager.py`（Gradle v2 插件、定制 `android_source.zip` 注入、APK 后处理与 `aapt2` 校验）、`ios_packager.py`（macOS CI Xcode 导出、静态选择器链接、`Info.plist`/`PrivacyInfo.xcprivacy` 补丁与无签名 IPA 归档）、`verify.py`（三端产物统一验真与摘要报告） |
-| `lib_release_common.sh` | Bash | 兼容旧 Shell 调用的共享函数库（主打包链路已迁入 `tools/release/common.py`） |
 | `package_release.sh` | Windows | 薄壳兼容入口（`exec python -m release.win_packager "$@"`） |
 | `pack_media.py` | 全平台 | 从解包目录或现有 `media.pak` 打包媒体归档；`--prune-game-data` 按活体清单剔除死资产，`--lossless` 对 PNG/BMP 做像素级无损 WebP 压缩，`--delta`（配合 `--lossless`，可选 `--delta-mode exact|png-only`、`--delta-jpg-tolerance 0..2`、`--delta-webp-method 4..6`）启用 `WOLFDLT2` Modes 1–3（稠密/稀疏掩码/ZigZag 残差）跨目录多级（`depth<=3`）帧间差分与 `exact` 档 JPG→无损 WebP 优化，`--extra-root` 仅补缺失路径 |
 | `fix_integrity_level.ps1` | Windows | 将工作区或指定路径的 NTFS 完整性级别从 Low 重置为 Medium；`-GrantCurrentUser` 用于普通权限修复 |
@@ -53,5 +56,4 @@
 
 | 脚本/目录 | 平台 | 说明 |
 | :--- | :--- | :--- |
-| `dev/` | Bash / PowerShell | 离线开发期环境辅助脚本归档目录（`env.sh`、`env.ps1`、`setpath.ps1`，用于配置历史 Rust/CMake/FFmpeg 等辅助工具链 PATH，不参与 Godot 发包） |
 | `local.env.sh` | Bash | 本机私有（已 `.gitignore`）：供本地覆盖 `GODOT`、`DOTNET`、`GODOT_TEMPLATES_DIR`、`JAVA_HOME`、`ANDROID_HOME` 等工具路径 |

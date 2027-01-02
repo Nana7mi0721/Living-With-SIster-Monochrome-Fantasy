@@ -49,7 +49,7 @@
   - 支持 **Windows 桌面**、**Android** 与 **iOS** 移动端原生运行，内置空闲自动降帧、切后台内存裁剪、按需贴图恢复、异步预取、音频路由断播自愈与 iOS `bg_resume` 存活快照。
   - **7 级总音量与独立三轨混音**：点击游戏内左上角原版喇叭图标（或 `Shift+V` / 快捷抽屉 / 手柄 `Back`）可弹出音频设置面板，顶部提供可交互 7 级总音量（`0–6`，联动原版 `Sys[100..102]` / `Var[357]` 与左上角喇叭方块），下方提供 `BGM` / `BGS` / `SE` 三轨 `0–10`（11 级）独立混音与一键静音（PC 支持 `Ctrl+M`，手柄支持 `L3`）。
   - **玩家向自动播放（Auto-Read）与纯净隐藏 UI**：`Shift+A` 或快捷抽屉开关自动播放，支持慢 / 中 / 快三档按字数动态停顿；手动点击或按键推进对话时保持开启并重置当前句计时，遇选项 / 弹窗 / 切后台 / 隐藏 UI 时自动暂停并随后恢复；可通过 `Shift+S`、左键/轻点右上角 `AUTO` 胶囊角标或快捷抽屉调速（PC 右键点击角标直接关闭）。纯净隐藏 UI 赏 CG 支持 `Shift+H` / 鼠标中键 / 双指捏合或上滑 / 快捷抽屉「隐藏 UI 赏 CG」 / 手柄 `X`。
-  - **原生手柄支持（试验性，尚未经真机手柄全面验证）**：支持 Xbox / PlayStation / Switch / Steam Deck / 蓝牙手柄即插即用，具备多设备单主控隔离、断连防卡死、左摇杆主轴迟滞与 D-Pad 优先 / SOCD、时间连发、LT/RT 施密特迟滞与 Android 卡死容错、**右摇杆 `1024×576` 双轨虚拟光标**（含 `L3` 静音与 `RT`/`R3`/`LT` 点击）、日系确认/取消互换、Android Back `100 ms` 防双退与移动端 `1.5 s` 断连触控宽限；移动端支持双击空白取消、7 级层级返回与长按快进；桌面端支持 `Shift+F12` 一键导出含**崩溃黑匣子（Crash Flight Recorder）**轨迹的脱敏诊断报告。
+  - **原生手柄支持（试验性，尚未经真机手柄全面验证）**：支持 Xbox / PlayStation / Switch / Steam Deck / 蓝牙手柄即插即用，具备多设备单主控隔离、断连防卡死、左摇杆主轴迟滞与 D-Pad 优先 / SOCD、时间连发、LT/RT 施密特迟滞与 Android 卡死容错、**右摇杆 `1024×576` 双轨虚拟光标**（含 `L3` 静音与 `RT`/`R3`/`LT` 点击）、日系确认/取消互换、Android Back `100 ms` 防双退、iOS GameController plist 合规与移动端 `1.5 s` 断连触控宽限；移动端支持双击空白取消、7 级层级返回与长按快进；桌面端支持 `Shift+F12` 一键导出含**崩溃黑匣子（Crash Flight Recorder）**轨迹（`[FlightRecorder]` / `[LastUncleanExit]`）的脱敏诊断报告。
 - **💾 原版存档无缝双向互导与跨端传档**
   - 完备兼容原版 `.sav` 二进制存档文件结构与 HBOX `.rpgsave`，支持老存档直接载入与跨平台互导。
   - 支持本地文件导入导出、移动端系统分享，以及局域网**免扫码自动发现 + 6 位配对码直连拉取**与浏览器扫码上传。
@@ -80,11 +80,11 @@ flowchart TD
 
     subgraph CoreEngine["确定性逻辑内核 (C# Core VM)"]
         JSONData --> EventVM["事件调度虚拟机<br>(godot/core_cs/EventVm.cs)"]
-        EventVM --> StateMachine["游戏状态机与变量库<br>(GameSession.cs, VarDb)"]
-        EventVM --> InputRouter["输入路由器<br>(InputRouter.gd)"]
+        EventVM --> StateMachine["游戏状态机与变量存储<br>(GameSession.cs, Variables.cs)"]
     end
 
     subgraph Presentation["前端呈现层 (Godot 4 Presentation)"]
+        InputRouter["输入路由器 (InputRouter.gd)"] --> StateMachine
         StateMachine --> PictureStage["复合立绘舞台 (PictureStage.gd)"]
         StateMachine --> MessageWindow["对话消息窗口 (MessageWindow.gd)"]
         StateMachine --> ChoiceWindow["多项分支窗口 (ChoiceWindow.gd)"]

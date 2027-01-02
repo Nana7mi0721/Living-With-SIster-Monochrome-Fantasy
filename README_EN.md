@@ -69,7 +69,7 @@ Powered by **Godot 4.7.2 Mono** with a **.NET 8 C# deterministic Event VM** and 
 
 ## 🏛️ System Architecture
 
-The project features a decoupled three-tier architecture:
+The project adopts a decoupled architecture with an **offline preprocessing pipeline**, a **deterministic C# core**, a **Godot presentation layer**, and an **archived Oracle verification baseline**:
 
 ```mermaid
 flowchart TD
@@ -80,11 +80,11 @@ flowchart TD
 
     subgraph CoreEngine["Deterministic C# Core"]
         JSONData --> EventVM["Event Virtual Machine<br>(godot/core_cs/EventVm.cs)"]
-        EventVM --> StateMachine["State Machine & VarDb<br>(GameSession.cs)"]
-        EventVM --> InputRouter["Input Router<br>(InputRouter.gd)"]
+        EventVM --> StateMachine["State Machine & Variables<br>(GameSession.cs, Variables.cs)"]
     end
 
     subgraph Presentation["Godot 4 Presentation Layer"]
+        InputRouter["Input Router (InputRouter.gd)"] --> StateMachine
         StateMachine --> PictureStage["Composite Picture Stage (PictureStage.gd)"]
         StateMachine --> MessageWindow["Dialogue Window (MessageWindow.gd)"]
         StateMachine --> ChoiceWindow["Branch Choice Window (ChoiceWindow.gd)"]
@@ -144,12 +144,12 @@ Download the latest release (`0.1.2`) for your platform from the [Releases Page]
 - **Android APK**: Install `LWSMF-0.1.2-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
 - **iOS IPA**: Sideload `LWSMF-0.1.2-ios-arm64-full.ipa` on iOS 15.0+ using your preferred signing/sideloading tool.
 
-See [`CHANGELOG.md`](CHANGELOG.md) and `godot/presentation_gd/SaveTransferArchive.gd`.
+Windows uses the product name “妹相随～黑白世界的缤纷冒险～” and Android/iOS use the display name “妹相随”. See [`CHANGELOG.md`](CHANGELOG.md) and `godot/presentation_gd/SaveTransferArchive.gd` for release notes and cross-device save transfer details.
 
 ### 2. Prepare Game Assets
 > **Notice**: This **source repository** contains only engine source code, converters, tests, and technical documentation. **Neither the repository source tree nor Git packages contain any plaintext commercial media assets** (no original graphics, audio, fonts, or other assets). Official distributed **installers** are built from legitimately owned original game data at packaging time and carry converted runtime resources (`game_data/` and `media.pak`); these resources are not distributed through the Git source repository.
 
-- **Pre-built Release Packages (`0.1.2`)**: Official release packages bundle offline-converted `game_data/` and lossless delta `media.pak` and run out of the box **without Python**.
+- **Pre-built Release Packages (`0.1.2`)**: Official release packages ship only the runtime, offline-converted `game_data/`, and lossless delta `media.pak`—no `converter/`, `docs/`, `tools/`, `oracle/`, tests, or NuGet cache—and run out of the box **without Python**. All three platforms use custom stripped 2D Mono export templates and do not fall back to official full templates.
 - **Building from Source**: Ensure you have legitimately purchased and installed the original game via Steam (`SteamLibrary/steamapps/common/Living With SIster Monochrome Fantasy`), unpack its `Data` directory into `work/all/` first (see [converter/README.md](converter/README.md)), then run `python -m converter all` to generate `game_data/` before launching the project.
 
 ---

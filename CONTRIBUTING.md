@@ -34,21 +34,24 @@
 dotnet build godot/Lwsmf.csproj -c Debug -warnaserror
 dotnet build godot/Lwsmf.csproj -c Release -warnaserror
 dotnet build godot/Lwsmf.csproj -c ExportRelease -warnaserror
+# Android 目标构建（需要 .NET 9.0 SDK）
+dotnet build godot/Lwsmf.csproj -c ExportRelease -p:GodotTargetPlatform=android -warnaserror
 ```
 
 ### 3.2 运行自动化门禁测试
 ```bash
 # 1. 仓库卫生、文档链接、隐私审计与脚本语法检查（无商业数据要求，与 CI 同步）
-python tools/lint_repo_hygiene.py
 python tools/lint_decisions.py
+python tools/lint_repo_hygiene.py
 python tools/release_audit.py --repo-scan
-python -m compileall -q tools converter
-for f in tools/*.sh; do bash -n "$f"; done
+python -m compileall -q tools converter oracle
+python tools/mobile/windows_pe.py --help
+find tools -name '*.sh' -exec bash -c 'status=0; for f do bash -n "$f" || status=1; done; exit "$status"' _ {} +
 
 # 2. 纯离线单测（Python 转换器 / 工具链 + C# 核心单测）
-python -m unittest discover -s converter/tests -p "test_*.py"
-python -m unittest discover -s tools -p "test_*.py"
 python -m unittest discover -s tools/mobile -p "test_*.py"
+python -m unittest discover -s tools -p "test_*.py"
+python -m unittest discover -s converter/tests -p "test_*.py"
 dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --nologo
 # 若改动了 Android Kotlin 插件，同时验证 Gradle 插件单测（对齐 CI android-plugin-test）
 python tools/release/android_packager.py --build-android-plugin

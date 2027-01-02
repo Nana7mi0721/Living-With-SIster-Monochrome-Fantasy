@@ -68,3 +68,11 @@ Before finishing, run the CI-aligned gates from `.github/workflows/ci.yml`:
 - Stage only relevant tracked or target files; never commit private documents or commercial assets.
 - Commit each verified milestone autonomously when requested by the active task or work order.
 - Push to the remote branch after the task round and all required checks pass.
+
+## Pirten Codex CLI 运行与交接硬规则（2027 最新阈值）
+
+1. **端到端闭环**：同一会话内完成读码 → 改文件 → 跑测试/clippy → 修复；保持工具调用与结果完整配对，不输出纯猜测结论。
+2. **绝不触碰凭据与隐私**：严禁读取 `.env`、`*.keystore`、`*.jks`、`*.p12`、`*.pem`、`~/.ssh` 等敏感路径；严禁在命令输出、日志或测试夹具中出现真实或高仿真 API Key / Token / PEM 私钥。
+3. **不压缩、不换模、停用自动审批**：禁止 `/compact`；保持 `gpt-6.3-astra` 与 `~/.codex/config.toml` 顶层 `approvals_reviewer = "user"` + `supports_websockets = true`。
+4. **100–110 轮安全交接（避开 130 轮 / 140 调用 / 400K tokens 上限）**：
+   - 累计助手/工具轮次达 **100–110 轮**（低于 111 轮提醒线）或自估上下文达 **300K–320K tokens** 时，立刻将当前改动收尾到可编译状态，写入 `HANDOFF.md`（总目标与验收 / 已完成改动 / 已运行验证与真实结果 / 下一步第一条指令 / 关键约束与排雷结论），停止开启新大改动并提示主代理开新会话接续。

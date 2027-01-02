@@ -146,7 +146,8 @@ class ReleaseToolsTest(unittest.TestCase):
 
         tpl_wf = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read", tpl_wf)
-        self.assertIn('--version "0.1.1-custom"', tpl_wf)
+        self.assertIn('--version "0.1.2"', tpl_wf)
+        self.assertEqual(tpl_wf.count("python-version: '3.12'"), 3)
         self.assertNotIn("ilammy/msvc-dev-cmd@v1\n", tpl_wf)
         self.assertIn("GODOT_MONO_WIN64_SHA256", tpl_wf)
         self.assertIn("GODOT_MONO_MACOS_SHA256", tpl_wf)

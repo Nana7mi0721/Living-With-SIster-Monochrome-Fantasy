@@ -3780,37 +3780,29 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("--delta", seen_pack_args[0])
 
     def test_lib_release_common_and_packaging_hardening_guards(self) -> None:
-        bash_bin = shutil.which("bash")
-        if bash_bin:
-            common_posix = (REPO_ROOT / "tools/lib_release_common.sh").as_posix()
-            with tempfile.TemporaryDirectory() as tmp:
-                t = Path(tmp)
-                good_log = t / "good.log"
-                good_log.write_text("Exporting project...\n[ DONE ] export\n", encoding="utf-8")
-                bad_log = t / "bad.log"
-                bad_log.write_text("ERROR: Project export for preset \"Android\" failed\n", encoding="utf-8")
-                proc = subprocess.run(
-                    [
-                        bash_bin,
-                        "-c",
-                        (
-                            f'ROOT="{REPO_ROOT.as_posix()}"\n'
-                            f'source "{common_posix}"\n'
-                            'printf "POSIX=%s\\n" "$(to_posix_path "C:\\\\Temp\\\\a.txt")"\n'
-                            'printf "WIN=%s\\n" "$(to_win_path "/d/Build/app.apk")"\n'
-                            f'check_godot_export_log_fatal "{good_log.as_posix()}" "good" && echo GOOD_OK\n'
-                            f'! check_godot_export_log_fatal "{bad_log.as_posix()}" "bad" && echo BAD_CAUGHT\n'
-                        ),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    check=True,
+        from release import common as release_common
+
+        self.assertFalse((REPO_ROOT / "tools/lib_release_common.sh").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            good_log = t / "good.log"
+            good_log.write_text("Exporting project...\n[ DONE ] export\n", encoding="utf-8")
+            bad_log = t / "bad.log"
+            bad_log.write_text("ERROR: Project export for preset \"Android\" failed\n", encoding="utf-8")
+            release_common.check_godot_export_log_fatal(good_log, "good")
+            with self.assertRaises(RuntimeError):
+                release_common.check_godot_export_log_fatal(bad_log, "bad")
+            if os.name == "nt":
+                self.assertEqual(
+                    release_common.normalize_cli_path("/d/Build/app.apk"),
+                    Path("D:/Build/app.apk"),
                 )
-                self.assertIn("POSIX=/c/Temp/a.txt", proc.stdout)
-                self.assertIn("WIN=D:/Build/app.apk", proc.stdout)
-                self.assertIn("GOOD_OK", proc.stdout)
-                self.assertIn("BAD_CAUGHT", proc.stdout)
+            else:
+                self.assertEqual(
+                    release_common.normalize_cli_path("/tmp/app.apk"),
+                    Path("/tmp/app.apk"),
+                )
+            self.assertEqual(release_common.to_godot_path(good_log), str(good_log.resolve()).replace("\\", "/"))
 
         and_py = (REPO_ROOT / "tools/release/android_packager.py").read_text(encoding="utf-8")
         ios_py = (REPO_ROOT / "tools/release/ios_packager.py").read_text(encoding="utf-8")
@@ -3842,9 +3834,8 @@ class MobileToolsTest(unittest.TestCase):
 
         self.assertFalse((REPO_ROOT / "tools/copyright_audit.py").exists())
         for rel_dev in ("tools/dev/env.sh", "tools/dev/env.ps1", "tools/dev/setpath.ps1"):
-            self.assertTrue((REPO_ROOT / rel_dev).is_file())
-        self.assertIn('/../.."', (REPO_ROOT / "tools/dev/env.sh").read_text(encoding="utf-8"))
-        self.assertIn("Split-Path -Parent $T", (REPO_ROOT / "tools/dev/env.ps1").read_text(encoding="utf-8"))
+            self.assertFalse((REPO_ROOT / rel_dev).exists())
+        self.assertFalse((REPO_ROOT / "tools/dev").exists())
 
         convert_bat = (REPO_ROOT / "converter/convert.bat").read_text(encoding="utf-8")
         self.assertIn("sys.version_info >= (3, 10)", convert_bat)
