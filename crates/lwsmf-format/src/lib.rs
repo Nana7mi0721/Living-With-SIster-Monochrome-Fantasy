@@ -11,6 +11,8 @@ pub mod error;
 pub mod json_artifact;
 pub mod lwsbin;
 pub mod media_pak;
+pub mod media_pak_writer;
+pub mod pixel_diff;
 pub mod wolf_archive;
 pub mod wolf_project;
 

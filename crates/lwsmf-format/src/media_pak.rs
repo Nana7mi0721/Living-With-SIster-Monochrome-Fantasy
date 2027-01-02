@@ -12,6 +12,12 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MIB: u64 = 1024 * 1024;
+pub(crate) const MAGIC: &[u8; 8] = b"WOLFMPK1";
+pub(crate) const HEADER_SIZE: usize = 32;
+pub(crate) const ALIGNMENT: u64 = 16;
+pub(crate) const INDEX_FIXED: u64 = 22;
+pub(crate) const MAX_INDEX_BYTES: u64 = 64 * MIB;
+pub(crate) const MAX_ENTRY_BYTES: u64 = 256 * MIB;
 const MAX_DECODED_DIMENSION: u32 = 16_384;
 const MAX_DECODED_PIXELS: u32 = 33_554_432;
 const EXTENSIONS: [&str; 5] = ["png", "jpg", "bmp", "jpeg", "webp"];
@@ -85,19 +91,19 @@ impl MediaPakReader {
 impl<Source: Read + Seek> MediaPakReader<Source> {
     pub fn from_reader(mut stream: Source) -> Result<Self> {
         let length = stream.seek(SeekFrom::End(0))?;
-        let header = read_at(&mut stream, 0, 32)?;
+        let header = read_at(&mut stream, 0, HEADER_SIZE)?;
         let mut reader = Reader(&header);
-        if reader.take(8)? != b"WOLFMPK1" || reader.u16()? != 1 || reader.u16()? != 0 {
+        if reader.take(8)? != MAGIC || reader.u16()? != 1 || reader.u16()? != 0 {
             return Err(Error::Invalid("WOLFMPK1 header"));
         }
         let count = reader.u32()?;
         let index = reader.u64()?;
         let length_index = reader.u64()?;
-        if index < 32
-            || index % 16 != 0
+        if index < HEADER_SIZE as u64
+            || index % ALIGNMENT != 0
             || index.checked_add(length_index) != Some(length)
-            || length_index > 64 * MIB
-            || u64::from(count) > length_index / 22
+            || length_index > MAX_INDEX_BYTES
+            || u64::from(count) > length_index / INDEX_FIXED
         {
             return Err(Error::Invalid("pack index bounds"));
         }
@@ -112,11 +118,11 @@ impl<Source: Read + Seek> MediaPakReader<Source> {
             let size = reader.u64()?;
             let crc32 = reader.u32()?;
             let path = reader.text(path_len)?;
-            if offset < 32
-                || offset % 16 != 0
+            if offset < HEADER_SIZE as u64
+                || offset % ALIGNMENT != 0
                 || offset > index
                 || size > index - offset
-                || size > 256 * MIB
+                || size > MAX_ENTRY_BYTES
             {
                 return Err(Error::Invalid("pack entry extent"));
             }
@@ -338,7 +344,7 @@ fn rgba_bytes((width, height): (u32, u32)) -> u64 {
     u64::from(width) * u64::from(height) * 4
 }
 
-fn check_dimensions((width, height): (u32, u32)) -> Result<()> {
+pub(crate) fn check_dimensions((width, height): (u32, u32)) -> Result<()> {
     if !(1..=MAX_DECODED_DIMENSION).contains(&width)
         || !(1..=MAX_DECODED_DIMENSION).contains(&height)
         || width * height > MAX_DECODED_PIXELS
