@@ -76,3 +76,10 @@ Before finishing, run the CI-aligned gates from `.github/workflows/ci.yml`:
 3. **不压缩、不换模、停用自动审批**：禁止 `/compact`；保持 `gpt-6.3-astra` 与 `~/.codex/config.toml` 顶层 `approvals_reviewer = "user"` + `supports_websockets = true`。
 4. **100–110 轮安全交接（避开 130 轮 / 140 调用 / 400K tokens 上限）**：
    - 累计助手/工具轮次达 **100–110 轮**（低于 111 轮提醒线）或自估上下文达 **300K–320K tokens** 时，立刻将当前改动收尾到可编译状态，写入 `HANDOFF.md`（总目标与验收 / 已完成改动 / 已运行验证与真实结果 / 下一步第一条指令 / 关键约束与排雷结论），停止开启新大改动并提示主代理开新会话接续。
+
+## Rust build speed and anti-bloat rules
+
+- Keep root `Cargo.toml` profiles (`dev` with `opt-level = 1` + `debug = "line-tables-only"`, `dev.package."*"` with `opt-level = 2` + `debug = false`, `dbg`, `release`, `release-dist`) and `.cargo/config.toml` (`rust-lld.exe` on `x86_64-pc-windows-msvc`); never set global `split-debuginfo = "unpacked"`.
+- Single-entry integration tests (matklad pattern): each crate under `crates/` has at most ONE integration test entry (e.g. `tests/integration/main.rs` organizing submodules via `mod`); never scatter multiple top-level `tests/*.rs` binaries.
+- Disable doctests on internal library crates: set `[lib]\ndoctest = false` in each internal library crate's `Cargo.toml`.
+- Trim dependency features and monomorphization bloat: set `default-features = false` with minimal required features on heavy crates (`image`, `serde`, `serde_json`, `clap`, `log`, `wgpu`, etc.); keep public generic wrappers thin by delegating immediately to non-generic inner functions (e.g. `&Path` or concrete handles); isolate graphics and audio dependencies strictly to their dedicated crates.

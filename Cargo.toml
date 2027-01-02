@@ -15,31 +15,45 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+
 [workspace.dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
 cap-std = "3"
-clap = { version = "4", features = ["derive"] }
-crc32fast = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+crc32fast = { version = "1", default-features = false, features = ["std"] }
 encoding_rs = "0.8"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
 tempfile = "3"
-thiserror = "2"
+thiserror = { version = "2", default-features = false, features = ["std"] }
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
+
+[profile.dbg]
+inherits = "dev"
+opt-level = 0
+debug = "full"
 
 [profile.release]
+opt-level = 3
 lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
 
 [profile.release-dist]
 inherits = "release"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
