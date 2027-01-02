@@ -206,13 +206,12 @@ fn is_safe_asset_path(path: &str) -> bool {
     {
         return false;
     }
-    path.split(['/', '\\'])
-        .all(|segment| {
-            segment != ".."
-                && (segment.is_empty()
-                    || segment == "."
-                    || (!segment.ends_with(' ') && !segment.ends_with('.')))
-        })
+    path.split(['/', '\\']).all(|segment| {
+        segment != ".."
+            && (segment.is_empty()
+                || segment == "."
+                || (!segment.ends_with(' ') && !segment.ends_with('.')))
+    })
 }
 
 pub fn import_bytes(

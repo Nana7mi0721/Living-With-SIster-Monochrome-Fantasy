@@ -63,11 +63,17 @@ fn both_operations_reject_different_shapes_even_with_equal_pixel_counts() {
     let actual = RgbaImage::new(3, 2);
     assert!(matches!(
         compare_rgba8(&expected, &actual, 255),
-        Err(Error::Dimensions { width: 3, height: 2 })
+        Err(Error::Dimensions {
+            width: 3,
+            height: 2
+        })
     ));
     assert!(matches!(
         render_diff_heatmap(&expected, &actual, 255),
-        Err(Error::Dimensions { width: 3, height: 2 })
+        Err(Error::Dimensions {
+            width: 3,
+            height: 2
+        })
     ));
 }
 

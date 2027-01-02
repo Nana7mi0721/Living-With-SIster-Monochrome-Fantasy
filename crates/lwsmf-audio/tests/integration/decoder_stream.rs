@@ -139,7 +139,10 @@ fn faded_stop_releases_looping_mono_and_stereo_workers_at_silence() {
         while source.strong_count() != 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(source.upgrade().is_none(), "decoder retained the WAV source");
+        assert!(
+            source.upgrade().is_none(),
+            "decoder retained the WAV source"
+        );
         assert_eq!(engine.mixer().stream_error(channel), None);
         assert_eq!(render(&mut engine.mixer(), 128), [0.0; 128]);
     }

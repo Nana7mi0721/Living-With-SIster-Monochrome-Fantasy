@@ -133,7 +133,10 @@ fn json_hints_prioritize_wifi_and_hotspot_and_keep_the_first_source_per_ip() {
     )
     .unwrap();
     let candidates = hints.candidates(&[], "android");
-    let ordered: Vec<_> = candidates.iter().map(|item| (item.ip, item.source)).collect();
+    let ordered: Vec<_> = candidates
+        .iter()
+        .map(|item| (item.ip, item.source))
+        .collect();
     assert_eq!(
         ordered,
         [

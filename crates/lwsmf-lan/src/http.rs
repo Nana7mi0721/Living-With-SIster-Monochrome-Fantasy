@@ -26,7 +26,10 @@ pub(crate) struct TimedStream<'a> {
 
 impl TimedStream<'_> {
     fn timeout(&self) -> io::Result<Duration> {
-        if self.cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if self
+            .cancelled
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         self.deadline
@@ -43,12 +46,25 @@ impl Read for TimedStream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let idle = Instant::now() + IO_TIMEOUT;
         loop {
-            let mut timeout = self.timeout()?.min(idle.saturating_duration_since(Instant::now()));
-            if timeout.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
-            if self.cancelled.is_some() { timeout = timeout.min(Duration::from_millis(200)); }
+            let mut timeout = self
+                .timeout()?
+                .min(idle.saturating_duration_since(Instant::now()));
+            if timeout.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if self.cancelled.is_some() {
+                timeout = timeout.min(Duration::from_millis(200));
+            }
             self.socket.set_read_timeout(Some(timeout))?;
             match self.socket.read(buf) {
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
                 result => {
                     self.timeout()?;
                     return result;

@@ -329,7 +329,8 @@ fn marker_stamp() -> String {
     let mut days = seconds / 86400;
     let mut year = 1970u64;
     let february = loop {
-        let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
         let length = if leap { 366 } else { 365 };
         if days < length {
             break if leap { 29 } else { 28 };

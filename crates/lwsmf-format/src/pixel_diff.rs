@@ -67,8 +67,8 @@ pub fn compare_rgba8(
     } else {
         total_error as f64 / (total_pixels as f64 * 4.0)
     };
-    let diff_bounds = (differing_pixels != 0)
-        .then(|| [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1]);
+    let diff_bounds =
+        (differing_pixels != 0).then(|| [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1]);
     Ok(PixelDiffReport {
         width,
         height,

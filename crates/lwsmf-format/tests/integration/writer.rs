@@ -37,7 +37,10 @@ fn loose_entries_are_sorted_aligned_and_independent_of_insertion_order() {
     assert_eq!(index, 144);
     let mut reader = MediaPakReader::from_reader(Cursor::new(pack)).unwrap();
     let summary = reader.inspect(true).unwrap();
-    assert_eq!((summary.entries, summary.bytes, summary.decoded), (3, 86, 0));
+    assert_eq!(
+        (summary.entries, summary.bytes, summary.decoded),
+        (3, 86, 0)
+    );
     assert_eq!(reader.entries()[0].path, "a.bin");
     assert_eq!(reader.entries()[1].path, "data/空.bin");
     assert_eq!(reader.entries()[2].path, "Sound/clip.bin");
@@ -54,7 +57,16 @@ fn failed_inserts_do_not_change_the_original_entry_or_index() {
     let mut writer = MediaPakWriter::new();
     writer.add_entry("Dir/É.bin", b"original").unwrap();
     for path in [
-        "dir/é.BIN", "", "../a", "a/./b", "a//b", "a/..", "/abs", "a:b", "a\\b", "a\0b",
+        "dir/é.BIN",
+        "",
+        "../a",
+        "a/./b",
+        "a//b",
+        "a/..",
+        "/abs",
+        "a:b",
+        "a\\b",
+        "a\0b",
     ] {
         assert!(writer.add_entry(path, b"bad").is_err());
     }
@@ -92,7 +104,8 @@ fn all_delta_modes_round_trip_offset_rectangles_losslessly() {
         if mode != 2 {
             target.put_pixel(3, 2, Rgba([200, 101, 2, 0]));
         }
-        let payload = encode_delta_rect(mode, path, &bytes, &base, &target, (2, 1), (4, 3)).unwrap();
+        let payload =
+            encode_delta_rect(mode, path, &bytes, &base, &target, (2, 1), (4, 3)).unwrap();
         let header = WolfDeltaHeader::parse(&payload).unwrap();
         assert_eq!((header.mode, header.flags), (mode, 0));
         assert_eq!(header.base_path, path);
@@ -101,12 +114,10 @@ fn all_delta_modes_round_trip_offset_rectangles_losslessly() {
         assert_eq!(header.origin, (2, 1));
         assert_eq!(header.patch, (4, 3));
         assert_eq!(header.patch_offset, 28 + path.len());
-        let patch = image::load_from_memory_with_format(
-            &payload[header.patch_offset..],
-            ImageFormat::Png,
-        )
-        .unwrap()
-        .into_rgba8();
+        let patch =
+            image::load_from_memory_with_format(&payload[header.patch_offset..], ImageFormat::Png)
+                .unwrap()
+                .into_rgba8();
         assert_eq!(patch.dimensions(), (4, 3));
         match mode {
             1 => assert_eq!(patch[(1, 1)], Rgba([200, 101, 2, 0])),
