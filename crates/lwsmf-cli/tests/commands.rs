@@ -10,6 +10,68 @@ fn cli() -> Command {
 }
 
 #[test]
+fn route_writes_a_scripted_trace_without_external_game_assets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("database.json"), b"{}").unwrap();
+    let programs = json!({"common_events":[],"maps":[{"id":9,"file":"TitleMap.mps","events":[{"id":2,"slots":[
+        {"op":121,"params":[2000001,4,0,4]},
+        {"op":250,"params":[18,97,0,4096,2000002]},
+        {"op":180,"params":[10]}
+    ]}]}]});
+    fs::write(root.join("programs.json"), programs.to_string()).unwrap();
+    let out = root.join("results/trace.json");
+    let output = cli()
+        .args(["route", "--game-data"])
+        .arg(root)
+        .args(["--frames", "2", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(out).unwrap()).unwrap();
+    assert_eq!(doc["schema"], "wolf.route");
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["route"], "title_newgame_map1005");
+    assert_eq!(doc["frames"], 2);
+    assert_eq!(doc["total_steps"], 3);
+    assert_eq!(
+        doc["steps"][0],
+        json!({"step":1,"frame":1,"map_id":-1,"event_id":2,"pc":0,"op":121,"vars":{"1":4},"str_vars":{},"effects":[]})
+    );
+    assert_eq!(doc["steps"][1]["vars"]["2"], 32);
+    assert_eq!(doc["steps"][1]["effects"][0]["kind"], "database");
+}
+
+#[test]
+fn invalid_routes_do_not_replace_existing_output_or_echo_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("previous.json");
+    fs::write(&out, b"previous").unwrap();
+    for args in [
+        ["route", "--frames", "0"].as_slice(),
+        &["route-full"],
+        &["route-full", "--live-semantics"],
+    ] {
+        let result = cli()
+            .args(args)
+            .arg("--game-data")
+            .arg(temp.path().join("missing-game-directory"))
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("missing-game-directory"));
+        assert_eq!(fs::read(&out).unwrap(), b"previous");
+    }
+}
+
+#[test]
 fn inspect_verifies_plaintext_digest_and_rejects_bad_base() {
     let output = cli()
         .args([

@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 clap.workspace = true
 lwsmf-format = { path = "../lwsmf-format" }
+lwsmf-game = { path = "../lwsmf-game" }
 lwsmf-vfs = { path = "../lwsmf-vfs" }
+lwsmf-vm = { path = "../lwsmf-vm" }
 serde_json.workspace = true
 sha2.workspace = true
 

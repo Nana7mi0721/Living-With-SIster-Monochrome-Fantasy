@@ -7,6 +7,7 @@ use lwsmf_format::common::redact;
 use lwsmf_format::database::GameDatabase;
 use lwsmf_format::media_pak::MediaPakReader;
 use lwsmf_format::Result;
+use lwsmf_game::route_driver::{self, RouteReport};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -25,6 +26,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Trace scripted title, new game and bedroom frames.
+    Route {
+        #[arg(long)]
+        game_data: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1500)]
+        frames: u32,
+    },
+    /// Drive the daytime and battle events through day five.
+    RouteFull {
+        #[arg(long)]
+        game_data: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        live_semantics: bool,
+    },
     /// Inspect a media.pak container and verify entry headers/CRCs.
     InspectPak {
         /// Path to media.pak
@@ -90,8 +109,25 @@ fn dump(database: &GameDatabase) {
     }
 }
 
+fn print_route(report: RouteReport) {
+    println!(
+        "wolf.route frames={} steps={} map={} rounds={} turns={} save_load=ok",
+        report.frames, report.total_steps, report.map_id, report.rounds, report.turn_starts
+    );
+}
+
 fn run(command: Commands) -> std::result::Result<(), Box<dyn std::error::Error>> {
     match command {
+        Commands::Route {
+            game_data,
+            out,
+            frames,
+        } => print_route(route_driver::route(&game_data, &out, frames)?),
+        Commands::RouteFull {
+            game_data,
+            out,
+            live_semantics,
+        } => print_route(route_driver::route_full(&game_data, &out, live_semantics)?),
         Commands::InspectPak { path, decode_all } => inspect(&path, decode_all)?,
         Commands::DumpDb { path, project_dir } => {
             let database = GameDatabase::load(path, project_dir.as_deref())?;
@@ -122,10 +158,12 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
             println!(
-                "lwsmf-cli {} (format {}, vfs {})",
+                "lwsmf-cli {} (format {}, vfs {}, vm {}, game {})",
                 env!("CARGO_PKG_VERSION"),
                 lwsmf_format::version(),
-                lwsmf_vfs::version()
+                lwsmf_vfs::version(),
+                lwsmf_vm::version(),
+                lwsmf_game::version()
             );
             return ExitCode::SUCCESS;
         }

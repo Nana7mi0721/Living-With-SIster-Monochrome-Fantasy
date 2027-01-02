@@ -374,7 +374,9 @@ version = "0.1.2"
 dependencies = [
  "clap",
  "lwsmf-format",
+ "lwsmf-game",
  "lwsmf-vfs",
+ "lwsmf-vm",
  "serde_json",
  "sha2",
  "tempfile",
