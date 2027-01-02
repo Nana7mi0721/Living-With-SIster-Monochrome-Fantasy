@@ -3,9 +3,21 @@
 //! Headless verification and inspection CLI for LWSMF.
 
 use clap::{Parser, Subcommand};
+use lwsmf_format::common::redact;
+use lwsmf_format::database::GameDatabase;
+use lwsmf_format::media_pak::MediaPakReader;
+use lwsmf_format::Result;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+mod verify;
 
 #[derive(Debug, Parser)]
-#[command(name = "lwsmf-cli", version, about = "LWSMF headless asset and runtime verifier")]
+#[command(
+    name = "lwsmf-cli",
+    version,
+    about = "LWSMF headless asset and runtime verifier"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -16,38 +28,107 @@ enum Commands {
     /// Inspect a media.pak container and verify entry headers/CRCs.
     InspectPak {
         /// Path to media.pak
-        path: std::path::PathBuf,
+        path: PathBuf,
+        /// Decode standard and delta images to RGBA8 in addition to checking headers.
+        #[arg(long)]
+        decode_all: bool,
     },
     /// Dump summary metadata from database.json / database.json.br.
     DumpDb {
         /// Path to database.json (or .json.br)
-        path: std::path::PathBuf,
+        path: PathBuf,
+        /// Directory containing optional editor project labels.
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
     },
-    /// Verify retail game_data, media.pak, and optional mod packages.
+    /// Verify the manifest, database, programs and optional media pack.
     VerifyAssets {
         /// Path to game_data directory
         #[arg(long)]
-        game_data: std::path::PathBuf,
+        game_data: PathBuf,
         /// Optional path to media.pak
         #[arg(long)]
-        media_pak: Option<std::path::PathBuf>,
+        media_pak: Option<PathBuf>,
     },
 }
 
-fn main() {
-    let cli = Cli::parse();
-    match cli.command {
-        Commands::InspectPak { path } => {
-            eprintln!("inspect-pak not yet implemented: {}", path.display());
-            std::process::exit(2);
+fn inspect(path: &Path, decode_all: bool) -> Result<()> {
+    let summary = MediaPakReader::open(path)?.inspect(decode_all)?;
+    println!(
+        "pak entries={} bytes={} images={} deltas={} astc={} decoded={} sha256={}",
+        summary.entries,
+        summary.bytes,
+        summary.images,
+        summary.deltas,
+        summary.astc,
+        summary.decoded,
+        summary.sha256
+    );
+    Ok(())
+}
+
+fn dump(database: &GameDatabase) {
+    for (name, tables) in database.containers() {
+        let rows: usize = tables.iter().map(|table| table.rows.len()).sum();
+        let fields: usize = tables.iter().map(|table| table.fields.len()).sum();
+        let mut samples = tables.iter().filter_map(|table| table.labels.as_ref());
+        let sample = samples.find(|labels| !labels.name.is_empty());
+        let title = sample.map_or("-", |labels| redact(&labels.name));
+        let field = sample
+            .and_then(|labels| labels.fields.iter().find(|label| !label.is_empty()))
+            .map_or("-", |label| redact(label));
+        println!(
+            "{name} tables={} rows={rows} fields={fields} sample={title:?}/{field:?}",
+            tables.len()
+        );
+    }
+}
+
+fn run(command: Commands) -> Result<()> {
+    match command {
+        Commands::InspectPak { path, decode_all } => inspect(&path, decode_all)?,
+        Commands::DumpDb { path, project_dir } => {
+            let database = GameDatabase::load(path, project_dir.as_deref())?;
+            database.validate()?;
+            dump(&database);
         }
-        Commands::DumpDb { path } => {
-            eprintln!("dump-db not yet implemented: {}", path.display());
-            std::process::exit(2);
+        Commands::VerifyAssets {
+            game_data,
+            media_pak,
+        } => {
+            verify::game_data(&game_data)?;
+            if let Some(path) = media_pak {
+                inspect(&path, false)?;
+            }
+            println!("assets verified");
         }
-        Commands::VerifyAssets { .. } => {
-            eprintln!("verify-assets not yet implemented");
-            std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
+            println!(
+                "lwsmf-cli {} (format {}, vfs {})",
+                env!("CARGO_PKG_VERSION"),
+                lwsmf_format::version(),
+                lwsmf_vfs::version()
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(error) if !error.use_stderr() => error.exit(),
+        Err(_) => {
+            eprintln!("invalid command or arguments; see lwsmf-cli --help");
+            return ExitCode::from(2);
+        }
+    };
+    match run(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
         }
     }
 }
