@@ -21,6 +21,20 @@ pub struct Dialogue {
     reply: Option<ChoiceReply>,
 }
 impl Dialogue {
+    pub fn cancel(&mut self) -> bool {
+        if !self.choices.is_empty() {
+            if !self.allow_cancel {
+                return false;
+            }
+            self.reply = Some(ChoiceReply::Cancel);
+            self.choices.clear();
+        } else if self.message.is_none() {
+            return false;
+        }
+        self.dismiss();
+        true
+    }
+
     pub fn pick(&mut self, index: i32) -> bool {
         if index as usize >= self.choices.len() {
             return false;

@@ -192,7 +192,31 @@ impl GameSession {
         self.install_anchors();
         Ok(())
     }
-    fn install_anchors(&mut self) {
+    pub fn saved_map(&mut self, file: &str, id: i32) -> Result<MapRuntime> {
+        let map = self
+            .loader
+            .map(file, Some(id))?
+            .ok_or(Error::Invalid("saved map"))?;
+        let mut runtime = MapRuntime::new(map);
+        runtime.terrain = self.tiles.build_terrain(&runtime.map).map(Arc::new);
+        Ok(runtime)
+    }
+
+    pub fn saved_program(
+        &mut self,
+        file: &str,
+        event: i32,
+    ) -> Result<Arc<lwsmf_vm::CompiledProgram>> {
+        self.loader
+            .map_event(file, event)?
+            .ok_or(Error::Invalid("saved event"))
+    }
+
+    pub fn reset_for_restore(&mut self, phase: Phase) {
+        self.reset(phase);
+    }
+
+    pub fn install_anchors(&mut self) {
         self.vm.should_skip_call = None;
         self.vm.on_instance_finished = None;
         if !self.vm.resume_on_child_return {

@@ -152,8 +152,10 @@ impl RichTextCache {
         }
     }
 
-    pub fn load_font_bytes(&mut self, bytes: Vec<u8>) {
-        self.fonts.db_mut().load_font_data(bytes);
+    pub fn load_font_bytes(&mut self, bytes: impl AsRef<[u8]> + Send + Sync + 'static) {
+        self.fonts
+            .db_mut()
+            .load_font_source(glyphon::fontdb::Source::Binary(std::sync::Arc::new(bytes)));
         self.entries.clear();
     }
 

@@ -29,6 +29,16 @@ pub struct Overlays {
     text_bytes: usize,
 }
 
+impl Overlays {
+    pub fn counts(&self) -> impl Iterator<Item = ((u8, i32), i32)> + '_ {
+        self.counts.iter().map(|(&key, &value)| (key, value))
+    }
+
+    pub fn cells(&self) -> impl Iterator<Item = (Key, &DbValue)> {
+        self.cells.iter().map(|(&key, value)| (key, value))
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct GameDatabase {
     base: Arc<Tables>,

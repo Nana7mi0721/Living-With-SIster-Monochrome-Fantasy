@@ -10,6 +10,7 @@ members = [
     "crates/lwsmf-render",
     "crates/lwsmf-lan",
     "crates/lwsmf-cli",
+    "crates/lwsmf-shell",
 ]
 
 [workspace.package]
@@ -35,16 +36,21 @@ encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 fs4 = "0.13"
 getrandom = "0.4"
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
 glyphon = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+memmap2 = "0.9"
 pollster = "0.4"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
+slotmap = { version = "1", default-features = false, features = ["std"] }
 symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "mp3", "wav", "pcm"] }
 tempfile = "3"
 thiserror = { version = "2", default-features = false, features = ["std"] }
 wgpu = { version = "24", default-features = false, features = ["wgsl", "dx12", "metal"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 
 [profile.dev]
 opt-level = 1

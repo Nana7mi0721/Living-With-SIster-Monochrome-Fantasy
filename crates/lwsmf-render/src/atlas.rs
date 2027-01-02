@@ -191,12 +191,29 @@ impl PagedAtlas {
         }
     }
 
+    pub fn empty_like(&self) -> Self {
+        Self {
+            max_texture_dim: self.max_texture_dim,
+            astc: self.astc,
+            revision: self.revision,
+            ..Self::default()
+        }
+    }
+
+    pub fn supports_astc(&self) -> bool {
+        self.astc
+    }
+
     pub fn revision(&self) -> AtlasRevision {
         self.revision
     }
 
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.pages.iter().map(|page| page.pixels.len()).sum()
     }
 
     pub fn page_format(&self, page: u32) -> Option<TextureFormat> {

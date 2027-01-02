@@ -1,0 +1,47 @@
+[package]
+name = "lwsmf-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lwsmf_shell"
+crate-type = ["rlib", "cdylib", "staticlib"]
+doctest = false
+
+[[bin]]
+name = "lwsmf"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.cargo]
+unused_dependencies = "warn"
+
+[dependencies]
+clap.workspace = true
+image.workspace = true
+lwsmf-audio = { path = "../lwsmf-audio" }
+lwsmf-format = { path = "../lwsmf-format" }
+lwsmf-game = { path = "../lwsmf-game" }
+lwsmf-lan = { path = "../lwsmf-lan" }
+lwsmf-render = { path = "../lwsmf-render" }
+lwsmf-save = { path = "../lwsmf-save" }
+lwsmf-vfs = { path = "../lwsmf-vfs" }
+lwsmf-vm = { path = "../lwsmf-vm" }
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+gilrs.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
