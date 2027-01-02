@@ -34,10 +34,7 @@ fn inspect_verifies_plaintext_digest_and_rejects_bad_base() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("CRC32"));
 }
 
-#[test]
-fn database_and_manifest_require_valid_structure_and_hashes() {
-    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let root = directory.path();
+fn write_game_data(root: &std::path::Path) {
     let database = br#"{"cdata":{"types":[{"fields":[],"rows":[{}]}]}}"#;
     let mut binary = b"LWSBIN01".to_vec();
     binary.extend(1u32.to_le_bytes());
@@ -51,6 +48,62 @@ fn database_and_manifest_require_valid_structure_and_hashes() {
     fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
     fs::write(root.join("database.json"), database).unwrap();
     fs::write(root.join("programs.lwsbin"), binary).unwrap();
+}
+
+#[test]
+fn verify_assets_checks_mod_layers_and_redacts_failures() {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = directory.path();
+    write_game_data(root);
+    let high = root.join("first");
+    let low = root.join("second");
+    let managed = root.join("managed");
+    for path in [&high, &low, &managed.join("third")] {
+        fs::create_dir_all(path.join("Data/BasicData")).unwrap();
+        fs::write(path.join("Data/BasicData/Database.dat"), b"data").unwrap();
+    }
+    let verify = || {
+        let mut command = cli();
+        command
+            .args(["verify-assets", "--game-data"])
+            .arg(root)
+            .arg("--mod-path")
+            .arg(&high)
+            .arg("--mod-path")
+            .arg(&low)
+            .arg("--mods-dir")
+            .arg(&managed);
+        command
+    };
+    let output = verify().output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("mods=3 entries=3 files=1 bytes=12"));
+    assert!(report.contains("script_profile_hash="));
+    assert!(!report.contains("script_profile_hash=-"));
+    assert!(report.contains("script_profile_hash=7c0721e55c595afb"));
+    let broken = root.join("untrusted-directory.zip");
+    fs::write(&broken, b"not an archive").unwrap();
+    let output = verify().arg("--mod-path").arg(broken).output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!error.contains("untrusted-directory"));
+    assert!(!error.contains(root.to_str().unwrap()));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("assets verified"));
+    fs::write(managed.join("mods_config.json"), b"{").unwrap();
+    assert!(!verify().output().unwrap().status.success());
+    assert_eq!(fs::read_dir(&managed).unwrap().count(), 2);
+}
+
+#[test]
+fn database_and_manifest_require_valid_structure_and_hashes() {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = directory.path();
+    write_game_data(root);
     let verify = || {
         cli()
             .args(["verify-assets", "--game-data"])

@@ -49,6 +49,12 @@ enum Commands {
         /// Optional path to media.pak
         #[arg(long)]
         media_pak: Option<PathBuf>,
+        /// Mod directory or ZIP; repeat in highest-priority-first order.
+        #[arg(long)]
+        mod_path: Vec<PathBuf>,
+        /// Verify enabled mods from this directory after explicit paths.
+        #[arg(long)]
+        mods_dir: Option<PathBuf>,
     },
 }
 
@@ -84,7 +90,7 @@ fn dump(database: &GameDatabase) {
     }
 }
 
-fn run(command: Commands) -> Result<()> {
+fn run(command: Commands) -> std::result::Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::InspectPak { path, decode_all } => inspect(&path, decode_all)?,
         Commands::DumpDb { path, project_dir } => {
@@ -95,10 +101,15 @@ fn run(command: Commands) -> Result<()> {
         Commands::VerifyAssets {
             game_data,
             media_pak,
+            mod_path,
+            mods_dir,
         } => {
             verify::game_data(&game_data)?;
             if let Some(path) = media_pak {
                 inspect(&path, false)?;
+            }
+            if !mod_path.is_empty() || mods_dir.is_some() {
+                verify::mods(&mod_path, mods_dir.as_deref())?;
             }
             println!("assets verified");
         }

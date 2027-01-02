@@ -5,7 +5,38 @@ use lwsmf_format::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub fn mods(paths: &[PathBuf], directory: Option<&Path>) -> lwsmf_vfs::Result<()> {
+    use lwsmf_vfs::{mod_config, Error, ModVfs};
+
+    let mut vfs = ModVfs::new();
+    for path in paths {
+        vfs.mount_path(path, false)?;
+    }
+    if let Some(dir) = directory {
+        let config = mod_config::load_read_only(dir)?;
+        let synced = mod_config::sync_with_directory(dir, Some(&config))?;
+        vfs.mount_config(dir, &synced, false)?;
+    }
+    let mut patches = 0;
+    for summary in vfs.summaries() {
+        if summary.is_zip && !summary.inspection.is_mod_zip {
+            return Err(Error::Invalid("mod ZIP signature"));
+        }
+        patches += summary.inspection.nested_patch_dirs.len();
+    }
+    let verified = vfs.verify_all()?;
+    let hash = match verified.script_profile_hash.as_str() {
+        "" => "-",
+        hash => hash,
+    };
+    println!(
+        "mods={} entries={} files={} bytes={} patches={patches} wolves={} script_profile_hash={hash}",
+        vfs.summaries().len(), verified.entries, vfs.file_count(), verified.bytes, verified.embedded_wolves
+    );
+    Ok(())
+}
 
 fn descriptor(item: &Value) -> Result<(u64, &str)> {
     let size = item["bytes"]
