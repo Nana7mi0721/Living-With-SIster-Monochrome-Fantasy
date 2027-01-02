@@ -397,6 +397,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lwsmf-game"
+version = "0.1.2"
+dependencies = [
+ "lwsmf-format",
+ "lwsmf-vfs",
+ "lwsmf-vm",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "lwsmf-vfs"
 version = "0.1.2"
 dependencies = [
@@ -408,6 +420,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "lwsmf-vm"
+version = "0.1.2"
+dependencies = [
+ "lwsmf-format",
  "thiserror",
 ]
 

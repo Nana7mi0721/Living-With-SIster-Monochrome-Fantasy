@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/lwsmf-format",
     "crates/lwsmf-vfs",
+    "crates/lwsmf-vm",
+    "crates/lwsmf-game",
     "crates/lwsmf-cli",
 ]
 

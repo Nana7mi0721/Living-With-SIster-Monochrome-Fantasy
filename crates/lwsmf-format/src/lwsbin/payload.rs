@@ -19,7 +19,7 @@ pub struct RunCondition {
     pub value: i32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Arguments {
     pub numeric_count: usize,
     pub string_count: usize,
@@ -30,13 +30,13 @@ pub struct Arguments {
     pub value_pages: Vec<Vec<i32>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CommonEvent {
     pub args: Option<Arguments>,
     pub program: Program,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Program {
     pub id: i32,
     pub title: Arc<str>,
@@ -46,7 +46,7 @@ pub struct Program {
     pub slots: Vec<Slot>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Slot {
     pub opcode: i32,
     pub branch_depth: usize,
@@ -55,7 +55,7 @@ pub struct Slot {
     pub move_route: Option<Box<MoveRoute>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MoveRoute {
     pub animation_frequency: i32,
     pub behavior_options: i32,
@@ -66,14 +66,14 @@ pub struct MoveRoute {
     pub commands: Vec<RouteCommand>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RouteCommand {
     pub kind: i32,
     pub u32_args: Vec<i32>,
     pub u8_args: Vec<i32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParsedMap {
     pub id: i32,
     pub file: Arc<str>,
@@ -85,7 +85,7 @@ pub struct ParsedMap {
     pub events: Vec<MapEvent>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MapEvent {
     pub id: i32,
     pub name: Arc<str>,
@@ -96,7 +96,7 @@ pub struct MapEvent {
     pub pages: Vec<Option<MapPage>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapTrigger {
     ActionKey,
     Autorun,
@@ -105,7 +105,7 @@ pub enum MapTrigger {
     Unknown,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MapPage {
     pub graphic: Arc<str>,
     pub trigger: MapTrigger,
@@ -118,7 +118,7 @@ pub struct MapPage {
     pub program_index: Option<usize>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PageCondition {
     pub enabled: bool,
     pub operator: i32,
