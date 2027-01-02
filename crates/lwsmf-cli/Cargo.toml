@@ -1,0 +1,19 @@
+[package]
+name = "lwsmf-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+lwsmf-format = { path = "../lwsmf-format" }
+lwsmf-vfs = { path = "../lwsmf-vfs" }
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
