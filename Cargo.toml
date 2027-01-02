@@ -5,7 +5,9 @@ members = [
     "crates/lwsmf-vfs",
     "crates/lwsmf-vm",
     "crates/lwsmf-game",
+    "crates/lwsmf-save",
     "crates/lwsmf-audio",
+    "crates/lwsmf-render",
     "crates/lwsmf-lan",
     "crates/lwsmf-cli",
 ]
@@ -24,20 +26,25 @@ unused_dependencies = "warn"
 
 [workspace.dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
+bytemuck = { version = "1", default-features = false, features = ["derive"] }
 cap-std = "3"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+cpal = { version = "0.16", default-features = false }
 crc32fast = { version = "1", default-features = false, features = ["std"] }
 encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+fs4 = "0.13"
 getrandom = "0.4"
+glyphon = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+pollster = "0.4"
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "mp3", "wav", "pcm"] }
-cpal = { version = "0.15", default-features = false }
 tempfile = "3"
 thiserror = { version = "2", default-features = false, features = ["std"] }
+wgpu = { version = "24", default-features = false, features = ["wgsl", "dx12", "metal"] }
 
 [profile.dev]
 opt-level = 1

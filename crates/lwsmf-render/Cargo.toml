@@ -1,0 +1,21 @@
+[package]
+name = "lwsmf-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glyphon.workspace = true
+image.workspace = true
+lwsmf-format = { path = "../lwsmf-format" }
+pollster.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
