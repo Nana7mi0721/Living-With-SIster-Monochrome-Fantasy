@@ -1,0 +1,21 @@
+[package]
+name = "lwsmf-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["device-output"]
+device-output = ["dep:cpal"]
+
+[dependencies]
+cpal = { workspace = true, optional = true }
+symphonia.workspace = true
+thiserror.workspace = true
