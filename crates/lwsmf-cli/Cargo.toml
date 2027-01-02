@@ -10,8 +10,11 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+image.workspace = true
 lwsmf-format = { path = "../lwsmf-format" }
 lwsmf-game = { path = "../lwsmf-game" }
+lwsmf-render = { path = "../lwsmf-render" }
+lwsmf-save = { path = "../lwsmf-save" }
 lwsmf-vfs = { path = "../lwsmf-vfs" }
 lwsmf-vm = { path = "../lwsmf-vm" }
 serde_json.workspace = true

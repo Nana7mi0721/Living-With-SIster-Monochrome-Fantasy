@@ -3,15 +3,21 @@
 //! Headless verification and inspection CLI for LWSMF.
 
 use clap::{Parser, Subcommand};
+use image::{codecs::png::PngEncoder, ImageEncoder, RgbaImage};
 use lwsmf_format::common::redact;
 use lwsmf_format::database::GameDatabase;
 use lwsmf_format::media_pak::MediaPakReader;
-use lwsmf_format::Result;
 use lwsmf_game::route_driver::{self, RouteReport};
+use lwsmf_vfs::atomic_io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod capture;
+mod diff_image;
+mod save_cmd;
 mod verify;
+
+type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,6 +32,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Render scripted game frames or a synthetic scene to PNGs.
+    Capture(capture::Options),
+    /// Compare RGBA pixels in two PNGs against independent tolerances.
+    DiffImage(diff_image::Options),
+    /// Identify and validate a save, printing a JSON report.
+    ProbeSave {
+        #[arg(long = "in")]
+        input: PathBuf,
+    },
+    /// Import a save and atomically export it in another format.
+    ConvertSave(save_cmd::Convert),
     /// Trace scripted title, new game and bedroom frames.
     Route {
         #[arg(long)]
@@ -77,7 +94,34 @@ enum Commands {
     },
 }
 
-fn inspect(path: &Path, decode_all: bool) -> Result<()> {
+fn file_parts(path: &Path) -> CliResult<(&Path, &Path)> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or("missing file name")?;
+    Ok((parent, Path::new(name)))
+}
+
+fn write_output(path: &Path, bytes: &[u8]) -> CliResult {
+    let (parent, name) = file_parts(path)?;
+    std::fs::create_dir_all(parent).map_err(|_| "cannot create output directory")?;
+    atomic_io::write_bytes(parent, name, bytes).map_err(|_| "cannot publish output file")?;
+    Ok(())
+}
+
+fn encode_png(image: &RgbaImage) -> CliResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes).write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(bytes)
+}
+
+fn inspect(path: &Path, decode_all: bool) -> lwsmf_format::Result<()> {
     let summary = MediaPakReader::open(path)?.inspect(decode_all)?;
     println!(
         "pak entries={} bytes={} images={} deltas={} astc={} decoded={} sha256={}",
@@ -116,8 +160,12 @@ fn print_route(report: RouteReport) {
     );
 }
 
-fn run(command: Commands) -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn run(command: Commands) -> CliResult {
     match command {
+        Commands::Capture(options) => capture::run(options)?,
+        Commands::DiffImage(options) => diff_image::run(options)?,
+        Commands::ProbeSave { input } => save_cmd::probe(&input)?,
+        Commands::ConvertSave(options) => save_cmd::convert(options)?,
         Commands::Route {
             game_data,
             out,
@@ -158,12 +206,14 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
             println!(
-                "lwsmf-cli {} (format {}, vfs {}, vm {}, game {})",
+                "lwsmf-cli {} (format {}, vfs {}, vm {}, game {}, render {}, save {})",
                 env!("CARGO_PKG_VERSION"),
                 lwsmf_format::version(),
                 lwsmf_vfs::version(),
                 lwsmf_vm::version(),
-                lwsmf_game::version()
+                lwsmf_game::version(),
+                lwsmf_render::version(),
+                lwsmf_save::version()
             );
             return ExitCode::SUCCESS;
         }
@@ -176,7 +226,7 @@ fn main() -> ExitCode {
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            eprintln!("error: {}", redact(&error.to_string()));
             ExitCode::FAILURE
         }
     }

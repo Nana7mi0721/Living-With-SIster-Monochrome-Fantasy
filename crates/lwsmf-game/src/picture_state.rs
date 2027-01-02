@@ -16,6 +16,10 @@ fn arg(cmd: &PictureCmd, index: usize, default: i32) -> i32 {
 }
 
 impl PictureState {
+    pub fn iter(&self) -> impl Iterator<Item = &PictureCmd> {
+        self.0.values()
+    }
+
     pub fn apply(&mut self, mut cmd: PictureCmd) {
         match cmd.action {
             PictureAction::Erase => {
@@ -46,6 +50,9 @@ impl PictureState {
     }
     pub fn get(&self, number: i32) -> Option<&PictureCmd> {
         self.0.get(&number)
+    }
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &PictureCmd> {
+        self.0.values()
     }
     pub fn query(&self, number: i32, field: i32, pointer: (i32, i32)) -> Option<i32> {
         let entry = self.get(number);
